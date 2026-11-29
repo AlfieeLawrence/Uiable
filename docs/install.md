@@ -53,6 +53,8 @@ UIABLE_BIND=127.0.0.1
 
 Keep bind on localhost unless you put it behind a firewall, VPN, or HTTPS proxy. Set `UIABLE_SECURE_COOKIE=1` when serving over HTTPS.
 
+The first-run **setup token** is always printed in the server log (and written to `$UIABLE_DATA_DIR/setup.token`). It is required to create the first admin account when `UIABLE_BIND` is not a loopback address, or when `UIABLE_REQUIRE_SETUP_TOKEN=1`. On localhost it is optional. The file is removed once setup completes. See [Security](security.md).
+
 ## Security model
 
 Uiable is effectively **root on the host** (`privileged`, host PID/net, Docker socket, `/host`). Prefer **localhost + SSH tunnel (or Connect) + strong password + 2FA**.

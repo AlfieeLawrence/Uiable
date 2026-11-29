@@ -186,6 +186,30 @@ function buildCreateSpec(insp, image) {
   return { spec, extraNetworks };
 }
 
+function applyEnvPatch(envList, patch) {
+  if (patch == null) return Array.isArray(envList) ? envList.slice() : [];
+  const map = new Map();
+  for (const e of envList || []) {
+    const i = String(e).indexOf('=');
+    map.set(i < 0 ? e : e.slice(0, i), i < 0 ? '' : e.slice(i + 1));
+  }
+  const entries = Array.isArray(patch)
+    ? patch.map((e) => { const i = String(e).indexOf('='); return [i < 0 ? e : e.slice(0, i), i < 0 ? '' : e.slice(i + 1)]; })
+    : Object.entries(patch);
+  for (const [k, v] of entries) {
+    if (!k) continue;
+    if (v === null || v === undefined) map.delete(k);
+    else map.set(String(k), String(v));
+  }
+  return [...map].map(([k, v]) => k + '=' + v);
+}
+
+function isRootUser(user) {
+  const u = String(user || '').trim();
+  if (!u) return true; // Docker default is the image user, often root — treat empty as root for role checks
+  return u === 'root' || u === '0' || /^0:/.test(u) || /^root:/.test(u);
+}
+
 async function pullImage(ref, log = () => {}) {
   const p = parseImageRef(ref);
   if (!p) throw Object.assign(new Error(`Can't pull "${ref}": the container uses an image ID, not a name`), { status: 400 });
@@ -205,7 +229,7 @@ async function pullImage(ref, log = () => {}) {
  * Old container is renamed, not removed, until the new one is created and started;
  * any failure puts the old one back.
  */
-async function recreate(cid, { pull = true, log = () => {}, runHost } = {}) {
+async function recreate(cid, { pull = true, log = () => {}, runHost, env } = {}) {
   const insp = await module.exports.inspect(cid);
   const name = String(insp.Name || '').replace(/^\//, '');
   const image = insp.Config && insp.Config.Image;
@@ -232,6 +256,7 @@ async function recreate(cid, { pull = true, log = () => {}, runHost } = {}) {
   }
   if (pull) await pullImage(image, log);
   const { spec, extraNetworks } = buildCreateSpec(insp, image);
+  if (env) spec.Env = applyEnvPatch(spec.Env, env);
   const wasRunning = !!(insp.State && insp.State.Running);
   const old = `${name}_old_${Date.now()}`;
   let newId = null;
@@ -255,8 +280,198 @@ async function recreate(cid, { pull = true, log = () => {}, runHost } = {}) {
   return { name, via: 'api', id: newId };
 }
 
+
+function bad(msg, status = 400) {
+  return Object.assign(new Error(msg), { status });
+}
+
+function lineList(value) {
+  if (value == null || value === '') return [];
+  if (Array.isArray(value)) return value.map((x) => String(x));
+  return String(value).split(/\r?\n/);
+}
+
+function parsePortNum(s, label) {
+  const n = String(s || '').trim();
+  if (!/^[0-9]{1,5}$/.test(n)) throw bad('Invalid ' + label + ' port: ' + n);
+  const v = Number(n);
+  if (v < 1 || v > 65535) throw bad('Invalid ' + label + ' port: ' + n);
+  return String(v);
+}
+
+function parseHostIp(s) {
+  const ip = String(s || '').trim();
+  if (!ip) return '';
+  if (ip.startsWith('[')) {
+    if (!ip.endsWith(']')) throw bad('Invalid host IP: ' + ip);
+    const inner = ip.slice(1, -1);
+    if (!/^[0-9a-fA-F:]+$/.test(inner) || !inner.includes(':')) throw bad('Invalid host IP: ' + ip);
+    return inner;
+  }
+  const parts = ip.split('.');
+  if (parts.length === 4 && parts.every((o) => /^(?:0|[1-9][0-9]{0,2})$/.test(o) && Number(o) <= 255)) return ip;
+  throw bad('Invalid host IP: ' + ip + ' (IPv6 addresses need brackets, e.g. [::1]:8080:80)');
+}
+
+// host:container[/proto] with optional host IP (IP:host:container[/proto] or [ipv6]:host:container[/proto]).
+function parsePortLine(line) {
+  const raw = String(line || '').trim();
+  if (!raw || raw.startsWith('#')) return null;
+  let proto = 'tcp';
+  let rest = raw;
+  const slash = rest.lastIndexOf('/');
+  if (slash > 0) {
+    proto = rest.slice(slash + 1).toLowerCase();
+    rest = rest.slice(0, slash);
+    if (!['tcp', 'udp', 'sctp'].includes(proto)) throw bad('Invalid port protocol: ' + proto + ' (use tcp, udp or sctp)');
+  }
+  let hostIp = '', hostPort, containerPort;
+  if (rest.startsWith('[')) {
+    const end = rest.indexOf(']');
+    if (end < 0) throw bad('Invalid port mapping: ' + raw);
+    hostIp = parseHostIp(rest.slice(0, end + 1));
+    const tail = rest.slice(end + 1);
+    if (!tail.startsWith(':')) throw bad('Invalid port mapping: ' + raw + ' (use [ipv6]:host:container)');
+    const parts = tail.slice(1).split(':');
+    if (parts.length !== 2) throw bad('Invalid port mapping: ' + raw + ' (use host:container[/proto] or IP:host:container[/proto])');
+    hostPort = parsePortNum(parts[0], 'host');
+    containerPort = parsePortNum(parts[1], 'container');
+  } else {
+    const parts = rest.split(':');
+    if (parts.length === 2) {
+      hostPort = parsePortNum(parts[0], 'host');
+      containerPort = parsePortNum(parts[1], 'container');
+    } else if (parts.length === 3) {
+      hostIp = parseHostIp(parts[0]);
+      hostPort = parsePortNum(parts[1], 'host');
+      containerPort = parsePortNum(parts[2], 'container');
+    } else {
+      const hint = parts.length > 3
+        ? ' (IPv6 addresses need brackets, e.g. [::1]:8080:80)'
+        : ' (use host:container[/proto] or IP:host:container[/proto])';
+      throw bad('Invalid port mapping: ' + raw + hint);
+    }
+  }
+  const key = containerPort + '/' + proto;
+  const binding = { HostPort: hostPort };
+  if (hostIp) binding.HostIp = hostIp;
+  return { key, binding };
+}
+
+function parsePorts(input) {
+  const exposed = {};
+  const bindings = {};
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    for (const [cport, hostp] of Object.entries(input)) {
+      const key = /\//.test(cport) ? cport : cport + '/tcp';
+      const [cp, proto] = key.split('/');
+      parsePortNum(cp, 'container');
+      if (proto && !['tcp', 'udp', 'sctp'].includes(String(proto).toLowerCase())) throw bad('Invalid port protocol: ' + proto);
+      const canon = parsePortNum(cp, 'container') + '/' + (proto ? String(proto).toLowerCase() : 'tcp');
+      const host = hostp && typeof hostp === 'object'
+        ? hostp
+        : { HostPort: parsePortNum(hostp, 'host') };
+      if (host.HostPort != null) host.HostPort = parsePortNum(host.HostPort, 'host');
+      if (host.HostIp) host.HostIp = parseHostIp(host.HostIp.startsWith('[') ? host.HostIp : host.HostIp);
+      exposed[canon] = {};
+      (bindings[canon] || (bindings[canon] = [])).push(host);
+    }
+    return { ExposedPorts: exposed, PortBindings: bindings };
+  }
+  for (const line of lineList(input)) {
+    const p = parsePortLine(line);
+    if (!p) continue;
+    exposed[p.key] = {};
+    (bindings[p.key] || (bindings[p.key] = [])).push(p.binding);
+  }
+  return { ExposedPorts: exposed, PortBindings: bindings };
+}
+
+function parseVolumeLine(line) {
+  const raw = String(line || '').trim();
+  if (!raw || raw.startsWith('#')) return null;
+  const parts = raw.split(':');
+  if (parts.length < 2 || parts.length > 3) throw bad('Invalid volume: ' + raw + ' (use source:target or source:target:ro)');
+  const source = parts[0].trim();
+  const target = parts[1].trim();
+  const mode = parts.length === 3 ? parts[2].trim().toLowerCase() : '';
+  if (!source) throw bad('Invalid volume: ' + raw + ' (missing source)');
+  if (!target || !target.startsWith('/')) throw bad('Invalid volume target: ' + (target || raw) + ' (container path must be absolute)');
+  if (mode && mode !== 'ro' && mode !== 'rw') throw bad('Invalid volume mode: ' + mode + ' (use ro or omit)');
+  const named = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(source);
+  const hostPath = source.startsWith('/') || source === '.' || source.startsWith('./') || source.startsWith('../');
+  if (!named && !hostPath) throw bad('Invalid volume source: ' + source + ' (named volume or host path)');
+  const bind = hostPath;
+  const docker = source + ':' + target + (mode === 'ro' ? ':ro' : '');
+  return { source, target, mode: mode || 'rw', bind, docker };
+}
+
+function parseVolumes(input) {
+  const binds = [];
+  for (const line of lineList(input)) {
+    const v = parseVolumeLine(line);
+    if (!v) continue;
+    binds.push(v.docker);
+  }
+  return binds;
+}
+
+function parseCreateOptions(body) {
+  const b = body || {};
+  const image = String(b.image || '').trim();
+  if (!image) throw bad('image is required');
+  const ports = parsePorts(b.ports);
+  const volSrc = (b.volumes != null && b.volumes !== '') ? b.volumes : b.binds;
+  const binds = parseVolumes(volSrc);
+  return {
+    image,
+    name: String(b.name || '').trim(),
+    env: b.env,
+    cmd: b.cmd,
+    entrypoint: b.entrypoint,
+    workdir: b.workdir,
+    user: b.user,
+    restart: b.restart,
+    network: b.network,
+    privileged: !!b.privileged,
+    pull: !!b.pull,
+    start: b.start !== false,
+    binds,
+    ports,
+  };
+}
+
+async function createFromBody(body, log = () => {}) {
+  const b = parseCreateOptions(body);
+  const image = b.image;
+  if (b.pull) await pullImage(image, log);
+  const name = b.name;
+  const spec = { Image: image };
+  if (b.env) spec.Env = applyEnvPatch([], b.env);
+  if (b.cmd) spec.Cmd = Array.isArray(b.cmd) ? b.cmd : String(b.cmd).split(/\s+/).filter(Boolean);
+  if (b.entrypoint) spec.Entrypoint = Array.isArray(b.entrypoint) ? b.entrypoint : [b.entrypoint];
+  if (b.workdir) spec.WorkingDir = String(b.workdir);
+  if (b.user) spec.User = String(b.user);
+  const hc = {};
+  if (b.restart) hc.RestartPolicy = { Name: String(b.restart) };
+  if (b.binds && b.binds.length) hc.Binds = b.binds.slice();
+  if (b.network) hc.NetworkMode = String(b.network);
+  if (b.privileged) hc.Privileged = true;
+  if (b.ports && Object.keys(b.ports.PortBindings).length) {
+    spec.ExposedPorts = b.ports.ExposedPorts;
+    hc.PortBindings = b.ports.PortBindings;
+  }
+  spec.HostConfig = hc;
+  const q = name ? '?name=' + encodeURIComponent(name) : '';
+  const created = await request('POST', '/containers/create' + q, { body: spec });
+  if (b.start !== false && created && created.Id) {
+    await request('POST', '/containers/' + created.Id + '/start');
+  }
+  return created;
+}
+
 module.exports = {
-  maskEnv, detail, statsAll, parseImageRef, buildCreateSpec, pullImage, recreate, _request: request,
+  maskEnv, detail, statsAll, parseImageRef, buildCreateSpec, applyEnvPatch, isRootUser, pullImage, recreate, createFromBody, parsePortLine, parsePorts, parseVolumeLine, parseVolumes, parseCreateOptions, _request: request,
   get SOCK() { return socketPath(); },
   available, engine, socketPath,
   info: () => request('GET', '/info'),
@@ -281,4 +496,7 @@ module.exports = {
     if (!map[what]) throw Object.assign(new Error('Bad prune target'), { status: 400 });
     return request('POST', map[what]);
   },
+  networks: () => request('GET', '/networks'),
+  connectNetwork: (cid, net) => request('POST', `/networks/${id(net)}/connect`, { body: { Container: cid } }),
+  disconnectNetwork: (cid, net) => request('POST', `/networks/${id(net)}/disconnect`, { body: { Container: cid } }),
 };

@@ -33,6 +33,6 @@ async function startServer(t, { data, env = {} } = {}) {
     };
     return call;
   };
-  return { base, port, data, client, output: () => out };
+  return { base, port, data, hostRoot: root, client, output: () => out };
 }
 module.exports = { startServer, freePort };

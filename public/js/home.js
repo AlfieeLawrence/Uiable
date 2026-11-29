@@ -244,13 +244,19 @@ async function activateTile(t) {
       if (!c) { toast('Container not found', true); return; }
       const name = (c.Names && c.Names[0]) || c.Name || c.Id.slice(0, 12);
       const running = /running/i.test(c.State);
+      const paused = /paused/i.test(c.State);
       const buttons = [{ label: 'Close', value: null }];
       if (can('operator')) {
         if (running) {
           buttons.push({ label: 'Stop', cls: 'danger', value: () => { ctrAction(c.Id, name.replace(/^\//, ''), 'stop'); return true; } });
           buttons.push({ label: 'Restart', value: () => { ctrAction(c.Id, name.replace(/^\//, ''), 'restart'); return true; } });
+          buttons.push({ label: 'Pause', value: async () => { await POST('/docker/containers/' + c.Id + '/pause'); toast('Paused ' + name.replace(/^\//, '')); return true; } });
+        } else if (paused) {
+          buttons.push({ label: 'Resume', cls: 'primary', handler: async () => { await POST('/docker/containers/' + c.Id + '/unpause'); toast('Resumed ' + name.replace(/^\//, '')); return true; } });
+          buttons.push({ label: 'Restart', value: async () => { await POST('/docker/containers/' + c.Id + '/restart'); toast('Restarted ' + name.replace(/^\//, '')); return true; } });
         } else {
           buttons.push({ label: 'Start', cls: 'primary', handler: async () => { await POST('/docker/containers/' + c.Id + '/start'); toast('Started'); return true; } });
+          buttons.push({ label: 'Restart', handler: async () => { await POST('/docker/containers/' + c.Id + '/restart'); toast('Restarted ' + name.replace(/^\//, '')); return true; } });
         }
       }
       // Try open URL from ports
@@ -258,7 +264,7 @@ async function activateTile(t) {
       const pub = ports.find((p) => p.PublicPort);
       if (pub) buttons.unshift({ label: 'Open UI', cls: 'primary', handler: () => { window.open(`http://${location.hostname}:${pub.PublicPort}`, '_blank', 'noopener'); return true; } });
       buttons.splice(1, 0, { label: 'Details', value: () => { location.hash = `#/docker/c/${c.Id.slice(0, 12)}`; return true; } });
-      await modal({ title: name.replace(/^\//, ''), body: `<p>State: <span class="chip ${running ? 'ok' : ''}">${esc(c.State)}</span></p><p class="muted small mono">${esc(c.Image || '')}</p>`, buttons });
+      await modal({ title: name.replace(/^\//, ''), body: `<p class="row small"><i class="hdot ${running ? 'ok' : paused ? 'warn' : ''}" aria-hidden="true"></i><span class="chip ${running ? 'ok' : paused ? 'warn' : ''}">${esc(c.Status || c.State)}</span></p><p class="muted small mono">${esc(c.Image || '')}</p>`, buttons });
     } catch (e) { toastErr(e); }
   }
 }

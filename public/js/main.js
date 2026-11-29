@@ -1,8 +1,9 @@
 'use strict';
 /* Auth screens, home (app grid + widgets) and the dashboard. */
 
-function authScreen(setup) {
+function authScreen(setup, state) {
   let ticket = null;
+  const tokenRequired = !!(setup && state && state.setupTokenRequired);
   const paint = (mode) => {
     $('#app').innerHTML = `<div class="auth-wrap"><div class="card auth">
       <img class="logo" src="/favicon.svg" alt="">
@@ -12,7 +13,8 @@ function authScreen(setup) {
         ${mode === '2fa' ? `<label class="field"><span>Authentication code</span><input name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus></label>`
           : `<label class="field"><span>Username</span><input name="username" autocomplete="username" required value="${setup ? 'admin' : ''}"></label>
              <label class="field"><span>Password</span><input name="password" type="password" autocomplete="${setup ? 'new-password' : 'current-password'}" required minlength="${setup ? 8 : 1}"></label>
-             ${setup ? '<label class="field"><span>Confirm password</span><input name="confirm" type="password" autocomplete="new-password" required></label>' : ''}`}
+             ${setup ? '<label class="field"><span>Confirm password</span><input name="confirm" type="password" autocomplete="new-password" required></label>' : ''}
+             ${setup ? `<label class="field"><span>Setup token${tokenRequired ? '' : ' (optional)'}</span><input name="setupToken" autocomplete="off" spellcheck="false" ${tokenRequired ? 'required' : ''}><span class="muted small">${tokenRequired ? 'Printed in the server log when Uiable starts, and stored as <span class="mono">setup.token</span> in the data directory.' : 'Only needed if this server is bound beyond localhost, or <span class="mono">UIABLE_REQUIRE_SETUP_TOKEN=1</span> is set. Printed in the server log.'}</span></label>` : ''}`}
         <div class="error-text"></div>
         <button class="primary" type="submit">${setup ? 'Create account' : mode === '2fa' ? 'Verify' : 'Sign in'}</button>
         ${mode === '2fa' ? '<button type="button" data-back style="margin-top:8px;width:100%;justify-content:center">Back</button>' : ''}
@@ -32,7 +34,9 @@ function authScreen(setup) {
           if (r.backupRemaining != null && r.backupRemaining < 3) toast(`Only ${r.backupRemaining} backup codes left`, true);
         } else {
           if (setup && f.password.value !== f.confirm.value) { err.textContent = 'Passwords do not match'; btn.disabled = false; return; }
-          const r = await api('POST', setup ? '/setup' : '/login', { username: f.username.value.trim(), password: f.password.value });
+          const body = { username: f.username.value.trim(), password: f.password.value };
+          if (setup && f.setupToken) body.setupToken = f.setupToken.value.trim();
+          const r = await api('POST', setup ? '/setup' : '/login', body);
           if (r.twoFactor) { ticket = r.ticket; paint('2fa'); return; }
           State.user = r.user; State.role = r.role; State.csrf = r.csrf;
         }
@@ -54,8 +58,8 @@ async function boot() {
       sessionStorage.setItem('uiable-reload-' + s.build, '1'); location.reload(); return;
     }
     State.version = s.version; State.build = s.build || ''; State.buildDate = s.buildDate || ''; State.user = s.user; State.role = s.role; State.csrf = s.csrf; State.displayName = s.displayName || ''; State.linuxUser = s.linuxUser || ''; State.features = s.features || { store: true };
-    if (s.setup) return authScreen(true);
-    if (!s.user) return authScreen(false);
+    if (s.setup) return authScreen(true, s);
+    if (!s.user) return authScreen(false, s);
     if (s.needsBinding) await linuxBindDlg({ firstLogin: true });
     route();
   } catch (e) {

@@ -191,18 +191,19 @@ Pages.files = (el, params) => {
       <div class="crumbs" data-crumbs></div>
       <button class="icon" data-refresh title="Refresh">${ICON.refresh}</button>
     </div>
-    <div class="toolbar">
+    <div class="toolbar" data-writebar>
       <button data-upload>${ICON.upload} Upload files</button><button data-upload-dir>${ICON.upload} Upload folder</button>
       <button data-mkdir>${ICON.folderPlus} New folder</button><button data-touch>${ICON.plus} New file</button>
       <span data-selactions class="row hidden"><span class="muted small" data-selcount></span><button class="sm" data-dlsel>${ICON.download} Download</button><button class="sm danger" data-delsel>${ICON.trash} Delete</button></span>
       <div class="spacer"></div><input class="search" placeholder="Filter this folder…" style="max-width:200px">
-      <label class="row small"><input type="checkbox" data-sudo> Use sudo</label>
+      <label class="row small" data-sudowrap><input type="checkbox" data-sudo> Use sudo</label>
       <label class="row small"><input type="checkbox" data-hidden ${showHidden ? 'checked' : ''}> Hidden files</label>
       <input type="file" multiple data-file class="hidden"><input type="file" multiple webkitdirectory data-dir class="hidden">
     </div>
     <div class="card flush dropzone" data-drop><div class="table-wrap"><table><thead><tr><th style="width:34px"><input type="checkbox" data-all></th>
       <th class="sortable" data-sort="name">Name</th><th class="sortable right" data-sort="size">Size</th><th class="sortable hide-sm" data-sort="mtime">Modified</th><th class="hide-sm">Permissions</th><th class="hide-sm">Owner</th><th></th></tr></thead><tbody></tbody></table></div></div>
-    <p class="muted small" style="margin-top:10px">Tip: drag files or whole folders onto the list to upload. Tick <b>Use sudo</b> to browse/upload/view paths that need root (uses a session sudo password). In the editor, use the Save ▾ menu for <b>Save as sudo</b>. Normal saves keep the original owner, group and mode.</p>`;
+    <p class="muted small" data-filestip style="margin-top:10px">Tip: drag files or whole folders onto the list to upload. Tick <b>Use sudo</b> to browse/upload/view paths that need root (uses a session sudo password). In the editor, use the Save ▾ menu for <b>Save as sudo</b>. Normal saves keep the original owner, group and mode. Non-admin access runs as your linked Linux user.</p>
+    <div class="card hidden" data-filesblocked style="margin-top:16px"><p class="muted" data-filesblockedmsg></p><p><a href="#/settings/account">Open Settings → My account</a> to link a Linux user.</p></div>`;
   const tbody = $('tbody', el);
 
   const visible = () => {
@@ -338,6 +339,36 @@ Pages.files = (el, params) => {
   const stopNav = (e) => { if (isFiles(e)) e.preventDefault(); };
   window.addEventListener('dragover', stopNav); window.addEventListener('drop', stopNav);
 
-  load(cwd);
+
+  let filesAccess = { canRead: true, canWrite: true, canSudo: true, needLink: false, error: null };
+  const applyFilesAccess = () => {
+    const write = !!filesAccess.canWrite;
+    const sudo = !!filesAccess.canSudo;
+    const read = !!filesAccess.canRead;
+    $$('[data-upload], [data-upload-dir], [data-mkdir], [data-touch], [data-delsel]', el).forEach((b) => b.classList.toggle('hidden', !write));
+    const sw = $('[data-sudowrap]', el); if (sw) sw.classList.toggle('hidden', !sudo);
+    if (!sudo) { useSudo = false; const cb = $('[data-sudo]', el); if (cb) { cb.checked = false; } }
+    const blocked = $('[data-filesblocked]', el);
+    const drop = $('[data-drop]', el);
+    const tip = $('[data-filestip]', el);
+    if (!read) {
+      if (blocked) { blocked.classList.remove('hidden'); const m = $('[data-filesblockedmsg]', el); if (m) m.textContent = filesAccess.error || 'Files is not available for this account.'; }
+      if (drop) drop.classList.add('hidden');
+      if (tip) tip.classList.add('hidden');
+    } else {
+      if (blocked) blocked.classList.add('hidden');
+      if (drop) drop.classList.remove('hidden');
+      if (tip) {
+        tip.classList.remove('hidden');
+        if (!write) tip.textContent = 'Viewers can browse and download as their linked Linux user. Writing files needs the operator or admin role.';
+        else if (!sudo) tip.textContent = 'Reads and writes run as your linked Linux user. Root (sudo) in Files is limited to admins, and to operators when their linked user can sudo on the host.';
+      }
+    }
+  };
+  (async () => {
+    try { filesAccess = await GET('/files/access') || filesAccess; } catch (e) { filesAccess = { canRead: false, canWrite: false, canSudo: false, needLink: true, error: e.message }; }
+    applyFilesAccess();
+    if (filesAccess.canRead) load(cwd);
+  })();
   return () => { window.removeEventListener('dragover', stopNav); window.removeEventListener('drop', stopNav); document.querySelectorAll('.ctx').forEach((c) => c.remove()); };
 };

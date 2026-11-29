@@ -285,10 +285,37 @@ function takeTicket(t) {
 const dropTicket = (t) => pending.delete(t);
 
 // ------------------------------------------------------------------ sessions
-function createSession(res, username) {
+function describeDevice(ua) {
+  const s = String(ua || '');
+  let browser = 'Browser';
+  if (/Uiable Connect/i.test(s)) browser = 'Connect';
+  else if (/Edg\//.test(s)) browser = 'Edge';
+  else if (/Chrome\//.test(s)) browser = 'Chrome';
+  else if (/Firefox\//.test(s)) browser = 'Firefox';
+  else if (/Safari\//.test(s) && !/Chrome/.test(s)) browser = 'Safari';
+  let os = '';
+  if (/Windows NT/i.test(s)) os = 'Windows';
+  else if (/Mac OS X/i.test(s)) os = 'macOS';
+  else if (/iPhone|iPad/i.test(s)) os = 'iOS';
+  else if (/Android/i.test(s)) os = 'Android';
+  else if (/Linux/i.test(s)) os = 'Linux';
+  if (!s) return 'Unknown device';
+  return os ? browser + ' on ' + os : browser;
+}
+
+const SESSION_LASTSEEN_MS = Math.max(1000, Number(process.env.UIABLE_SESSION_LASTSEEN_MS) || 60 * 1000);
+
+function createSession(res, username, req) {
   const token = crypto.randomBytes(32).toString('base64url');
   const csrf = crypto.randomBytes(24).toString('base64url');
-  sessions.set(hashToken(token), { username, csrf, created: Date.now(), expires: Date.now() + SESSION_TTL });
+  const id = 'ses_' + crypto.randomBytes(8).toString('hex');
+  const ua = (req && req.headers && req.headers['user-agent']) || '';
+  const ip = (req && req.socket && req.socket.remoteAddress) || '';
+  const now = Date.now();
+  sessions.set(hashToken(token), {
+    id, username, csrf, created: now, expires: now + SESSION_TTL,
+    ip, userAgent: String(ua).slice(0, 300), device: describeDevice(ua), lastSeen: now,
+  });
   persistSessions();
   res.setHeader('Set-Cookie', `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_TTL / 1000)}${process.env.UIABLE_SECURE_COOKIE === '1' ? '; Secure' : ''}`);
   return csrf;
@@ -310,7 +337,65 @@ function getSession(req) {
   if (s.expires < Date.now()) { sessions.delete(key); persistSessions(); return null; }
   const u = config.users.find((x) => x.username === s.username);
   if (!u) return null;
+  if (!s.id) { s.id = 'ses_' + crypto.randomBytes(8).toString('hex'); persistSessions(); }
+  const now = Date.now();
+  if (!s.lastSeen || now - s.lastSeen >= SESSION_LASTSEEN_MS) { s.lastSeen = now; persistSessions(); }
   return Object.assign({ key, role: u.role }, s);
+}
+
+function viewSession(s, currentKey, { includeUser } = {}) {
+  const row = {
+    id: s.id,
+    device: s.device || describeDevice(s.userAgent),
+    ip: s.ip || '',
+    created: s.created || null,
+    lastSeen: s.lastSeen || s.created || null,
+    current: !!(currentKey && currentKey === (s.key || null)),
+  };
+  if (includeUser) row.username = s.username;
+  return row;
+}
+
+function listSessions(username, { currentKey, all } = {}) {
+  const now = Date.now();
+  const out = [];
+  for (const [key, s] of sessions) {
+    if (s.expires < now) continue;
+    if (!all && s.username !== username) continue;
+    if (!s.id) { s.id = 'ses_' + crypto.randomBytes(8).toString('hex'); persistSessions(); }
+    out.push(viewSession(Object.assign({ key }, s), currentKey, { includeUser: !!all }));
+  }
+  out.sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
+  return out;
+}
+
+function revokeSession(id, { username, isAdmin, currentKey } = {}) {
+  for (const [key, s] of sessions) {
+    if (s.id !== id) continue;
+    if (!isAdmin && s.username !== username) throw err('Not your session', 403);
+    sessions.delete(key);
+    persistSessions();
+    return { ok: true, current: !!(currentKey && currentKey === key) };
+  }
+  throw err('No such session', 404);
+}
+
+function revokeOtherSessions(username, currentKey) {
+  let n = 0;
+  for (const [key, s] of sessions) {
+    if (s.username === username && key !== currentKey) { sessions.delete(key); n++; }
+  }
+  if (n) persistSessions();
+  return { ok: true, revoked: n };
+}
+
+function revokeAllSessions(username) {
+  let n = 0;
+  for (const [key, s] of sessions) {
+    if (s.username === username) { sessions.delete(key); n++; }
+  }
+  if (n) persistSessions();
+  return { ok: true, revoked: n };
 }
 
 function destroySession(req, res) {
@@ -336,8 +421,80 @@ function rateLimited(ip) {
 function recordFailure(ip) {
   const a = attempts.get(ip);
   if (!a || Date.now() - a.first > 15 * 60 * 1000) attempts.set(ip, { first: Date.now(), count: 1 }); else a.count++;
+  if (rateLimited(ip)) {
+    try {
+      const alerts = require('./alerts');
+      if (alerts.shouldFire && alerts.shouldFire('bruteforce:' + ip)) {
+        alerts.notify('bruteforce:' + ip, 'Repeated failed sign-ins', 'Address ' + ip + ' hit the login rate limit (10 failures in 15 minutes).').catch(() => {});
+      }
+    } catch (_) {}
+  }
 }
 function clearFailures(ip) { attempts.delete(ip); }
+
+// ---- First-run setup token (printed to logs; required when bound beyond localhost)
+const SETUP_TOKEN_FILE = path.join(DATA_DIR, 'setup.token');
+
+function isLoopbackBind(bind) {
+  const b = String(bind == null ? '127.0.0.1' : bind).trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return b === '127.0.0.1' || b === '::1' || b === 'localhost' || b === '::ffff:127.0.0.1' || b === '';
+}
+
+function setupTokenRequired(bind) {
+  const env = String(process.env.UIABLE_REQUIRE_SETUP_TOKEN || '').toLowerCase();
+  if (env === '1' || env === 'true' || env === 'yes') return true;
+  if (env === '0' || env === 'false') return false;
+  return !isLoopbackBind(bind);
+}
+
+function readSetupToken() {
+  try { return fs.readFileSync(SETUP_TOKEN_FILE, 'utf8').trim() || null; } catch (_) { return null; }
+}
+
+function ensureSetupToken() {
+  if (!needsSetup()) {
+    try { if (fs.existsSync(SETUP_TOKEN_FILE)) fs.unlinkSync(SETUP_TOKEN_FILE); } catch (_) {}
+    return null;
+  }
+  let tok = readSetupToken();
+  if (!tok) {
+    tok = crypto.randomBytes(18).toString('base64url');
+    fs.writeFileSync(SETUP_TOKEN_FILE, tok, { mode: 0o600 });
+    try { fs.chmodSync(SETUP_TOKEN_FILE, 0o600); } catch (_) {}
+  }
+  return tok;
+}
+
+function clearSetupToken() {
+  try { if (fs.existsSync(SETUP_TOKEN_FILE)) fs.unlinkSync(SETUP_TOKEN_FILE); } catch (_) {}
+}
+
+function consumeSetupToken(provided, bind) {
+  if (!setupTokenRequired(bind)) return true;
+  const want = ensureSetupToken();
+  const a = Buffer.from(String(want || ''));
+  const b = Buffer.from(String(provided || ''));
+  if (!a.length || a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  return true;
+}
+
+function logSetupToken(bind) {
+  const tok = ensureSetupToken();
+  if (!tok) return;
+  const need = setupTokenRequired(bind);
+  console.log('================================================================');
+  console.log('Uiable setup token' + (need ? ' (required to create the first admin account):' : ' (printed always; required if you bind beyond localhost):'));
+  console.log('  ' + tok);
+  console.log('Keep this log private. The token is also stored in ' + SETUP_TOKEN_FILE);
+  console.log('================================================================');
+}
+
+function publicSettings() {
+  const s = JSON.parse(JSON.stringify(config.settings || {}));
+  s.features = features();
+  s.linux = linuxSettings();
+  return s;
+}
 
 /** Express middleware: requires a session; enforces CSRF on unsafe methods. */
 
@@ -399,15 +556,59 @@ function revokeAllApiTokens() {
   save(CONFIG, config);
   return { revoked: n };
 }
+const TOKEN_LASTUSED_MS = Math.max(1000, Number(process.env.UIABLE_TOKEN_LASTUSED_MS) || 60 * 1000);
+const tokenWriteAt = new Map(); // token id -> ms of last disk write
+const tokenDirty = new Map(); // token id -> lastUsed ISO waiting for flush
+let tokenFlushTimer = null;
+let saveChain = Promise.resolve();
+
+function persistConfig() {
+  // Serialise config.json writes on the event loop; each write is atomic (tmp + rename).
+  saveChain = saveChain.then(() => { save(CONFIG, config); }).catch((e) => { console.error('[auth] config write failed:', e.message); });
+  return saveChain;
+}
+// Immediate synchronous write used by account changes (must land before the response).
+function persistConfigNow() {
+  save(CONFIG, config);
+}
+
+function flushTokenLastUsed() {
+  if (tokenFlushTimer) { clearTimeout(tokenFlushTimer); tokenFlushTimer = null; }
+  if (!tokenDirty.size) return { wrote: false };
+  const now = Date.now();
+  for (const [id, iso] of tokenDirty) {
+    const rec = (config.tokens || []).find((x) => x.id === id);
+    if (rec) rec.lastUsed = iso;
+    tokenWriteAt.set(id, now);
+  }
+  tokenDirty.clear();
+  persistConfigNow();
+  return { wrote: true };
+}
+
+function touchTokenLastUsed(rec) {
+  const now = Date.now();
+  rec.lastUsed = new Date(now).toISOString();
+  const prev = tokenWriteAt.get(rec.id) || 0;
+  if (prev && now - prev < TOKEN_LASTUSED_MS) {
+    tokenDirty.set(rec.id, rec.lastUsed);
+    const wait = TOKEN_LASTUSED_MS - (now - prev);
+    if (!tokenFlushTimer) tokenFlushTimer = setTimeout(flushTokenLastUsed, wait);
+    return { wrote: false };
+  }
+  tokenWriteAt.set(rec.id, now);
+  tokenDirty.delete(rec.id);
+  persistConfigNow();
+  return { wrote: true };
+}
+
 function verifyApiToken(raw) {
   if (!raw || typeof raw !== 'string') return null;
   const h = hashToken(raw);
   const rec = (config.tokens || []).find((x) => x.hash === h);
   if (!rec) return null;
   if (rec.expiresAt && Date.parse(rec.expiresAt) < Date.now()) return null;
-  rec.lastUsed = new Date().toISOString();
-  // debounce disk writes — at most once per 60s per token would be nicer; keep simple
-  save(CONFIG, config);
+  touchTokenLastUsed(rec);
   const scope = rec.scope || (rec.role === 'viewer' ? 'read' : 'operator');
   return { id: rec.id, name: rec.name, role: rec.role, scope, username: 'token:' + rec.name };
 }
@@ -451,7 +652,9 @@ const rw = (readMin, writeMin) => (req, res, next) => role(['GET', 'HEAD'].inclu
 module.exports = {
   DATA_DIR, ROLES, ROLE_NAMES, needsSetup, createUser, verify, setPassword, setRole, deleteUser, listUsers, findUser, renameUser, setDisplayName, linuxSettings, setLinuxSettings, setLinuxUser, features, setFeatures, FEATURE_DEFAULTS,
   createSession, getSession, destroySession, requireAuth, sameOrigin, killSessions,
-  listTokens, createApiToken, revokeApiToken, revokeAllApiTokens, verifyApiToken,
+  describeDevice, listSessions, revokeSession, revokeOtherSessions, revokeAllSessions,
+  isLoopbackBind, setupTokenRequired, ensureSetupToken, consumeSetupToken, clearSetupToken, logSetupToken, SETUP_TOKEN_FILE, publicSettings,
+  listTokens, createApiToken, revokeApiToken, revokeAllApiTokens, verifyApiToken, flushTokenLastUsed, TOKEN_LASTUSED_MS, touchTokenLastUsed,
   rateLimited, recordFailure, clearFailures, atLeast, role, rw,
   totpBegin, totpEnable, totpDisable, regenBackup, verifySecond, has2fa, issueTicket, takeTicket, dropTicket,
   _hotp: hotp, _counterNow: counterNow,

@@ -29,7 +29,6 @@ Pages.logs = (el) => {
   $('[data-follow]', el).onchange = (e) => {
     if (!e.target.checked) return stopFollow();
     const src = $('[data-src]', el).value;
-    if (src.startsWith('file:')) { toast('Live follow is available for the journal and containers', true); e.target.checked = false; return; }
     out.textContent = '';
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     ws = new WebSocket(`${proto}://${location.host}/ws/logs?source=${encodeURIComponent(src)}&q=${encodeURIComponent($('[data-q]', el).value)}`);

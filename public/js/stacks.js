@@ -6,13 +6,21 @@ Pages.stacks = (el, params) => {
   const load = async () => {
     try {
       const r = await GET('/stacks');
-      if (!r.stacks.length) { body.innerHTML = `<div class="empty">No compose stacks yet. Install something from the App store, or create one.</div>`; return; }
-      body.innerHTML = `<div class="grid cols-4" style="grid-template-columns:repeat(auto-fill,minmax(280px,1fr))">${r.stacks.map((s) => `
+      const discovered = r.discovered || [];
+      if (!r.stacks.length && !discovered.length) { body.innerHTML = `<div class="empty">No compose stacks yet. Install something from the App store, or create one.</div>`; return; }
+      const managed = r.stacks.map((s) => `
         <div class="card ctr"><div class="head"><div class="avatar" style="background:${ctrColor(s.name)}">${esc(s.name[0].toUpperCase())}</div>
           <div class="grow"><b class="ellipsis">${esc(s.name)}</b><div class="meta">${s.services} service(s)${s.meta && s.meta.app ? ' · ' + esc(s.meta.app) : ''}</div></div>
           <span class="chip ${s.state.running ? 'ok' : ''}">${s.state.running}/${s.state.total} up</span></div>
           <div class="btns"><a class="btn sm" href="#/stacks/${encodeURIComponent(s.name)}">Open</a>
-            ${can('operator') ? `<button class="sm" data-up="${esc(s.name)}">${ICON.play} Up</button><button class="sm" data-down="${esc(s.name)}">${ICON.stop} Down</button>` : ''}</div></div>`).join('')}</div>`;
+            ${can('operator') ? `<button class="sm" data-up="${esc(s.name)}">${ICON.play} Up</button><button class="sm" data-down="${esc(s.name)}">${ICON.stop} Down</button>` : ''}</div></div>`).join('');
+      const found = discovered.map((s) => `
+        <div class="card ctr"><div class="head"><div class="avatar" style="background:${ctrColor(s.name)}">${esc(s.name[0].toUpperCase())}</div>
+          <div class="grow"><b class="ellipsis">${esc(s.name)}</b><div class="meta">Discovered from compose labels${s.path ? ' · ' + esc(s.path) : ''}</div></div>
+          <span class="chip ${s.state.running ? 'ok' : ''}">${s.state.running}/${s.state.total} up</span></div>
+          <p class="muted small">Not managed by Uiable (running outside the stacks directory).</p></div>`).join('');
+      body.innerHTML = (managed ? `<div class="grid cols-4" style="grid-template-columns:repeat(auto-fill,minmax(280px,1fr))">${managed}</div>` : '')
+        + (found ? `<h3 class="muted" style="margin:18px 0 8px">Discovered on this host</h3><div class="grid cols-4" style="grid-template-columns:repeat(auto-fill,minmax(280px,1fr))">${found}</div>` : '');
     } catch (e) { body.innerHTML = `<div class="notice">${esc(e.message)}</div>`; }
   };
   $('[data-refresh]', el).onclick = load;

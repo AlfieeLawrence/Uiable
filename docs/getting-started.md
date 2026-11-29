@@ -20,3 +20,10 @@ Uiable runs **on** your Linux server as a privileged Docker container and gives 
 | Day-to-day SSH/SFTP without the dashboard | Use Connect alone |
 
 Next: [Install](install.md).
+
+## First-run setup
+
+On a fresh install the log prints a **setup token** (also stored as `setup.token` in the data directory, mode 0600). Open the UI, create the admin account, and paste the token when asked.
+
+- Bound to `127.0.0.1` / `::1` (the default): the token is printed but optional, so existing local setups keep working.
+- Bound beyond localhost, or `UIABLE_REQUIRE_SETUP_TOKEN=1`: the token is required. After the first admin is created, the file is deleted.

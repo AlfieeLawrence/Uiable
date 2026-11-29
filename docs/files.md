@@ -9,6 +9,15 @@ slug: files
 
 The **Files** app browses the host filesystem (same view the container sees via the host mount / local mode).
 
+## Who can use Files
+
+Reads and writes run as the signed-in account's **linked Linux user** (via `nsenter` and `runuser` / `su`), not as the privileged dashboard process.
+
+- **Viewers** can browse and download only, and only if their account is linked to a Linux user. Without a link, Files is blocked. They never get sudo or write access.
+- **Operators** can read and write as their linked Linux user. **Save as sudo** / **Use sudo** works only if that Linux user can actually `sudo` on the host (passwordless `sudo -n`, or a session sudo password). They cannot act as root just because the dashboard is privileged.
+- **Admins** can always use Files. If they have no linked user they act as root; if they are linked they browse as that user until they tick **Use sudo** (the explicit root choice).
+- Uiable's own data directory and Docker container config paths (`/var/lib/docker/containers`, the `uiable-data` volume, process `environ` files, and the runtime secrets dir) are **admin-only**, even if a symlink points at them.
+
 ## Basics
 
 - Browse folders; double-click a text file to edit (up to **5 MB**; binary files are refused).

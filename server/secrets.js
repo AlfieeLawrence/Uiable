@@ -325,10 +325,13 @@ function init(dataDir) {
   DATA_DIR = dataDir;
   try { fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 }); } catch (_) {}
   // Auto-unlock if passphrase available via env/key file
+  const afterUnlock = () => { try { require('./alerts').migrateChannelSecrets().catch((e) => console.error('[alerts] migrate:', e.message)); } catch (_) {} };
   if (!unlockedReady() && encryptedReady() && resolvePassphrase(null)) {
-    unlock(null).catch((e) => console.error('[secrets] auto-unlock failed:', e.message));
+    unlock(null).then(afterUnlock).catch((e) => console.error('[secrets] auto-unlock failed:', e.message));
   } else if (!unlockedReady() && fs.existsSync(legacyPlainPath()) && resolvePassphrase(null)) {
-    unlock(null).catch((e) => console.error('[secrets] migrate/unlock failed:', e.message));
+    unlock(null).then(afterUnlock).catch((e) => console.error('[secrets] migrate/unlock failed:', e.message));
+  } else if (unlockedReady()) {
+    afterUnlock();
   }
 }
 
@@ -338,6 +341,7 @@ router.post('/unlock', wrap(async (req, res) => {
   // never audit the passphrase
   const st = await unlock(pass);
   audit.write({ user: req.session.username, action: 'secrets.unlock', details: { encrypted: st.encrypted } });
+  try { await require('./alerts').migrateChannelSecrets(); } catch (_) {}
   res.json(st);
 }));
 router.post('/lock', wrap(async (req, res) => {

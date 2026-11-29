@@ -32,31 +32,50 @@ Pages.updates = (el) => {
         body.innerHTML = `<div class="card"><div class="card-title">Uiable agent
           <span class="chip ${r.update ? 'warn' : 'ok'}">${r.update ? 'update available' : 'up to date'}</span>
           ${r.checksumAsset ? '<span class="chip ok">checksum</span>' : '<span class="chip">no checksum</span>'}
-          ${r.rollbackReady ? '<span class="chip">rollback ready</span>' : ''}</div>
+          ${r.rollbackReady ? '<span class="chip">rollback ready</span>' : ''}
+          ${r.mode ? `<span class="chip">${esc(r.mode === 'image' ? 'image install' : 'source-tree install')}</span>` : ''}</div>
           <p>Current: <b class="mono">${esc(r.current || '?')}</b> · Latest: <b class="mono">${esc(r.latest || '?')}</b></p>
           <p class="muted small">Repo: ${esc(r.repo || '')}${r.url ? ` · <a href="${esc(r.url)}" target="_blank" rel="noopener">release notes</a>` : ''}</p>
           ${r.message ? `<div class="notice">${esc(r.message)}</div>` : ''}
+          ${r.status && r.status.phase ? `<p class="muted small">Last updater: <b>${esc(r.status.phase)}</b>${r.status.error ? ' — ' + esc(r.status.error) : ''}${r.status.updatedAt ? ' · ' + esc(fmtDate(r.status.updatedAt)) : ''}</p>` : ''}
           <div class="row wrap" style="gap:8px;margin-top:10px">
             <input data-pin placeholder="Pin version (e.g. 1.2.0)" style="max-width:160px" value="">
             <button class="primary" data-apply-self>Update${r.update ? ' to ' + esc(r.latest) : ''}</button>
             <button data-rollback ${r.rollbackReady ? '' : 'disabled'}>Rollback</button>
           </div>
-          <p class="muted small">Verifies sha256 when the release publishes a checksum asset, health-checks before/after swap, keeps a backup tree for one-click rollback.</p>
+          <p class="muted small">${r.mode === 'image'
+            ? 'Image-based install: a detached helper container pulls the GHCR image, health-checks this dashboard, and rolls back to the previous digest if the health-check fails. The dashboard may disconnect while the container is swapped; this page will catch up from the status file.'
+            : 'Source-tree install: pins a release, requires a sha256 checksum asset, health-checks, then swaps the tree and compose-rebuilds. Unverified releases are refused. Rollback restores the previous tree.'}</p>
         </div>`;
+        const waitImage = async () => {
+          for (let i = 0; i < 90; i++) {
+            await new Promise((res) => setTimeout(res, 2000));
+            try {
+              const s = await GET('/updates/self/status');
+              const ph = s.status && s.status.phase;
+              if (ph && ['healthy', 'failed', 'rolled-back'].includes(ph)) return s;
+            } catch (_) {}
+          }
+          return null;
+        };
         const b = $('[data-apply-self]', body);
         if (b) b.onclick = async () => {
           const pin = ($('[data-pin]', body).value || '').trim();
           const target = pin || r.latest;
-          if (!(await confirmDlg('Update Uiable to ' + target + '?', 'Checksum verify (when available), health-check, then compose rebuild. Dashboard may briefly disconnect.', { okLabel: 'Update' }))) return;
+          if (!(await confirmDlg('Update Uiable to ' + target + '?', r.mode === 'image' ? 'Starts a detached helper that pulls the new image, swaps the container, and rolls back if health-check fails. This dashboard may disconnect briefly.' : 'Checksum verify, health-check, then compose rebuild. Dashboard may briefly disconnect.', { okLabel: 'Update' }))) return;
           const j = await act(b, () => POST('/updates/self/apply', pin ? { version: pin } : {}));
-          if (j) await watchJob(j.job, 'Uiable self-update');
+          if (!j) return;
+          if (j.mode === 'image' || !j.job) { toast('Update helper started'); await waitImage(); }
+          else await watchJob(j.job, 'Uiable self-update');
           load(true);
         };
         const rb = $('[data-rollback]', body);
         if (rb) rb.onclick = async () => {
-          if (!(await confirmDlg('Rollback to previous install?', 'Restores the backup tree and rebuilds the container.', { okLabel: 'Rollback', danger: true }))) return;
+          if (!(await confirmDlg('Rollback to previous install?', r.mode === 'image' ? 'Starts a detached helper that swaps back to the previous image digest and health-checks.' : 'Restores the backup tree and rebuilds the container.', { okLabel: 'Rollback', danger: true }))) return;
           const j = await act(rb, () => POST('/updates/self/rollback'));
-          if (j) await watchJob(j.job, 'Uiable rollback');
+          if (!j) return;
+          if (j.mode === 'image' || !j.job) { toast('Rollback helper started'); await waitImage(); }
+          else await watchJob(j.job, 'Uiable rollback');
           load(true);
         };
       }

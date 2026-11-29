@@ -6,6 +6,9 @@ const host = require('./host');
 const docker = require('./docker');
 const jobs = require('./jobs');
 const audit = require('./audit');
+const su = require('./self-update');
+const path = require('path');
+const fs = require('fs');
 
 const router = express.Router();
 router.use(express.json());
@@ -249,6 +252,21 @@ function pickAsset(rel) {
   return { pkg, sum };
 }
 
+/** Decide whether a GitHub release can be installed. Requires a packaged asset and a checksum; never falls back to the unverified source tarball. */
+function planSelfApply(rel, { current, pin } = {}) {
+  const latest = String((rel && (rel.tag_name || rel.name)) || '').replace(/^v/, '');
+  if (!latest) throw bad('No release tag');
+  if (!pin && current && cmpVer(latest, current) <= 0) throw bad('Already up to date (current ' + current + ')');
+  const { pkg, sum } = pickAsset(rel || {});
+  if (!pkg || !pkg.browser_download_url) {
+    throw bad('No downloadable zip/tarball asset on this release. The source-tarball fallback has been removed; publish a checksummed uiable.zip or uiable.tar.gz.', 422);
+  }
+  if (!sum || !sum.browser_download_url) {
+    throw bad('Refusing to install: this release has no checksum asset. Publish checksums.txt (sha256) next to the zip.', 422);
+  }
+  return { latest, pkg, sum, url: pkg.browser_download_url };
+}
+
 async function fetchTextUrl(url) {
   const https = require('https');
   const http = require('http');
@@ -287,6 +305,55 @@ function healthUrl() {
   return process.env.UIABLE_HEALTH_URL || ('http://127.0.0.1:' + (process.env.UIABLE_PORT || process.env.PORT || '8080') + '/api/health');
 }
 
+function dataDir() {
+  try { return require('./auth').DATA_DIR; } catch (_) { return process.env.UIABLE_DATA_DIR || path.join(__dirname, '..', 'data'); }
+}
+
+async function resolveStatusHostPath() {
+  if (process.env.UIABLE_DATA_HOST) return path.join(process.env.UIABLE_DATA_HOST, su.statusFileName());
+  try {
+    const r = await host.run('docker', ['volume', 'inspect', '-f', '{{.Mountpoint}}', 'uiable-data'], { timeout: 8000 });
+    const mp = (r.stdout || '').trim();
+    if (r.code === 0 && mp) return path.join(mp, su.statusFileName());
+  } catch (_) {}
+  return path.join(su.installDir(), su.statusFileName());
+}
+
+async function startImageHelper({ action, image, previous, expectDigest }) {
+  const dir = dataDir();
+  const composeDir = process.env.UIABLE_COMPOSE_DIR || su.installDir();
+  const statusHost = await resolveStatusHostPath();
+  const now = {
+    phase: action === 'rollback' ? 'rolling-back' : 'starting',
+    action, image: image || '', previous: previous || '', error: '', alerted: false,
+  };
+  su.writeStatus(dir, now);
+  try { fs.writeFileSync(statusHost, JSON.stringify(Object.assign({}, now, { updatedAt: new Date().toISOString() }), null, 2), { mode: 0o600 }); } catch (_) {}
+  const { name, args } = su.helperRunArgs({
+    action, image, previous, expectDigest,
+    composeDir, service: process.env.UIABLE_SERVICE || 'uiable',
+    statusFile: statusHost, healthUrl: healthUrl(),
+  });
+  await host.run('docker', ['rm', '-f', name], { timeout: 15000 }).catch(() => {});
+  const r = await host.run('docker', args, { timeout: 180000 });
+  if (r.code !== 0) {
+    const err = ((r.stderr || r.stdout || 'docker run failed') + '').trim().slice(0, 400);
+    su.writeStatus(dir, { phase: 'failed', error: err });
+    throw bad('Failed to start the detached update helper: ' + err, 500);
+  }
+  return { helper: name, mode: 'image', status: su.readLiveStatus(dir) || su.readStatus(dir) };
+}
+
+function consumePendingUpdateAlert() {
+  const dir = dataDir();
+  const st = su.readLiveStatus(dir) || su.readStatus(dir);
+  if (!st || st.alerted) return null;
+  if (st.phase !== 'healthy' && st.phase !== 'failed' && st.phase !== 'rolled-back') return null;
+  st.alerted = true;
+  try { su.writeStatus(dir, st); } catch (_) {}
+  return st;
+}
+
 // Last self-update check result (the activity centre reads it; never triggers a fetch itself).
 const selfState = { at: 0, current: null, latest: null, update: false, url: null };
 const imagesCached = () => (cache.images && cache.images.images ? cache.images : null);
@@ -319,12 +386,28 @@ router.get('/self', wrap(async (req, res) => {
       repo,
       rollbackReady,
       backupDir: bak,
-      note: 'Apply pins a release, verifies sha256 when published, health-checks, then swaps. Rollback restores the previous tree.',
+      mode: su.detectInstallKind(),
+      imageRepo: su.IMAGE_REPO(),
+      status: su.readLiveStatus(dataDir()) || su.readStatus(dataDir()),
+      previous: su.readPrevious(dataDir()),
+      note: su.detectInstallKind() === 'image'
+        ? 'Image-based install: a detached helper container pulls the GHCR image, health-checks, and rolls back to the previous digest on failure. Source-tree installs keep using the checksummed zip/tarball path.'
+        : 'Source-tree install: apply pins a release, requires a sha256 checksum asset, health-checks, then swaps the tree. Unverified releases are refused. Rollback restores the previous tree.',
     });
   } catch (e) {
     res.json({ available: false, current, repo, message: e.message, update: false });
   }
 }));
+
+router.get('/self/status', (req, res) => {
+  const dir = dataDir();
+  res.json({
+    mode: su.detectInstallKind(),
+    status: su.readLiveStatus(dir) || su.readStatus(dir),
+    previous: su.readPrevious(dir),
+    rollbackReady: !!(su.readPrevious(dir) && su.readPrevious(dir).image),
+  });
+});
 
 router.post('/self/apply', wrap(async (req, res) => {
   const current = currentVersion();
@@ -334,19 +417,36 @@ router.post('/self/apply', wrap(async (req, res) => {
   const latest = (rel.tag_name || '').replace(/^v/, '');
   if (!latest) throw bad('No release tag');
   if (!pin && cmpVer(latest, current) <= 0) throw bad('Already up to date (current ' + current + ')');
-  const { pkg, sum } = pickAsset(rel);
-  const url = pkg ? pkg.browser_download_url : (rel.tarball_url || null);
-  if (!url) throw bad('No downloadable asset on release', 404);
-  let expectSha = null;
-  if (sum && sum.browser_download_url) {
-    try {
-      const txt = await fetchTextUrl(sum.browser_download_url);
-      expectSha = parseChecksum(txt, pkg ? pkg.name : '');
-    } catch (e) {
-      throw bad('Checksum asset present but could not be fetched: ' + e.message, 502);
+  const kind = su.detectInstallKind();
+  if (kind === 'image') {
+    const { pkg, sum } = pickAsset(rel);
+    let checksumText = '';
+    if (sum && sum.browser_download_url) {
+      try { checksumText = await fetchTextUrl(sum.browser_download_url); } catch (_) {}
     }
-    if (!expectSha) throw bad('Checksum asset present but no sha256 found for ' + (pkg && pkg.name), 502);
+    if (rel.body) checksumText += '\n' + rel.body;
+    const imgPlan = su.planImageApply(rel, { current, pin, checksumText });
+    const prev = su.readPrevious(dataDir()) || {};
+    const out = await startImageHelper({
+      action: 'apply',
+      image: imgPlan.ref,
+      previous: prev.image || prev.digest || '',
+      expectDigest: imgPlan.digest || '',
+    });
+    audit.write({ user: req.session.username, action: 'updates.self.apply', details: { from: current, to: latest, pin, mode: 'image', image: imgPlan.ref, helper: out.helper } });
+    return res.json({ ok: true, mode: 'image', to: latest, image: imgPlan.ref, digest: imgPlan.digest || null, helper: out.helper, status: out.status });
   }
+  const plan = planSelfApply(rel, { current, pin });
+  const { pkg, sum, url, latest: planned } = plan;
+  void planned;
+  let expectSha = null;
+  try {
+    const txt = await fetchTextUrl(sum.browser_download_url);
+    expectSha = parseChecksum(txt, pkg.name);
+  } catch (e) {
+    throw bad('Checksum asset present but could not be fetched: ' + e.message, 502);
+  }
+  if (!expectSha) throw bad('Checksum asset present but no sha256 found for ' + pkg.name, 502);
   const dest = installDir();
   const bak = backupDir();
   const job = jobs.runFn('Uiable self-update to ' + latest, req.session.username, async (log) => {
@@ -356,15 +456,11 @@ router.post('/self/apply', wrap(async (req, res) => {
     await host.run('mkdir', ['-p', tmp], { timeout: 5000 });
     const dl = await host.run('sh', ['-c', 'curl -fsSL "$0" -o "$1/pkg" || wget -qO "$1/pkg" "$0"', url, tmp], { timeout: 10 * 60 * 1000 });
     if (dl.code !== 0) throw new Error('Download failed: ' + (dl.stderr || dl.stdout));
-    if (expectSha) {
-      log('Verifying sha256 ' + expectSha.slice(0, 12) + '…\n');
-      const hs = await host.run('sha256sum', [tmp + '/pkg'], { timeout: 120000 });
-      const got = ((hs.stdout || '').trim().split(/\s+/)[0] || '').toLowerCase();
-      if (got !== expectSha) throw new Error('Checksum mismatch: got ' + got + ' expected ' + expectSha);
-      log('Checksum OK\n');
-    } else {
-      log('No checksum asset on release — skipping verify\n');
-    }
+    log('Verifying sha256 ' + expectSha.slice(0, 12) + '…\n');
+    const hs = await host.run('sha256sum', [tmp + '/pkg'], { timeout: 120000 });
+    const got = ((hs.stdout || '').trim().split(/\s+/)[0] || '').toLowerCase();
+    if (got !== expectSha) throw new Error('Checksum mismatch: got ' + got + ' expected ' + expectSha);
+    log('Checksum OK\n');
     // Stage extract for health peek
     const stage = tmp + '/stage';
     await host.run('mkdir', ['-p', stage], { timeout: 5000 });
@@ -412,6 +508,13 @@ router.post('/self/apply', wrap(async (req, res) => {
 router.post('/self/rollback', wrap(async (req, res) => {
   const dest = installDir();
   const bak = backupDir();
+  if (su.detectInstallKind() === 'image' || (su.readPrevious(dataDir()) && su.readPrevious(dataDir()).image)) {
+    const prev = su.readPrevious(dataDir()) || {};
+    if (!prev.image && !prev.digest) throw bad('No previous image digest recorded', 404);
+    const out = await startImageHelper({ action: 'rollback', image: prev.image || prev.digest, previous: prev.image || prev.digest });
+    audit.write({ user: req.session.username, action: 'updates.self.rollback', details: { mode: 'image', image: prev.image || prev.digest, helper: out.helper } });
+    return res.json({ ok: true, mode: 'image', helper: out.helper, status: out.status });
+  }
   const job = jobs.runFn('Uiable rollback', req.session.username, async (log) => {
     const check = await host.run('sh', ['-c', 'test -d "$0" && test -f "$0/package.json" && echo yes', bak], { timeout: 5000 });
     if (!(check.stdout || '').includes('yes')) throw new Error('No rollback tree at ' + bak);
@@ -427,4 +530,4 @@ router.post('/self/rollback', wrap(async (req, res) => {
 
 
 
-module.exports = Object.assign(router, { hostPackages, imageUpdates, selfState, imagesCached, hostCached: () => cache.packages || null });
+module.exports = Object.assign(router, { hostPackages, imageUpdates, selfState, imagesCached, hostCached: () => cache.packages || null, pickAsset, parseChecksum, planSelfApply, consumePendingUpdateAlert, dataDir });

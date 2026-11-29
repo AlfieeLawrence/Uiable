@@ -44,3 +44,65 @@ test('buildCreateSpec keeps settings, first network in create, the rest connecte
   assert.equal(host.extraNetworks.length, 0);
   assert.ok(!host.spec.NetworkingConfig || !Object.keys(host.spec.NetworkingConfig.EndpointsConfig || {}).length);
 });
+
+test('applyEnvPatch merges, updates and deletes keys', () => {
+  const out = require('../server/docker').applyEnvPatch(['A=1', 'B=2'], { B: '3', C: '4', A: null });
+  assert.deepEqual(out.sort(), ['B=3', 'C=4'].sort());
+  assert.deepEqual(require('../server/docker').applyEnvPatch([], ['X=y']), ['X=y']);
+});
+
+test('isRootUser treats empty, root and uid 0 as root', () => {
+  const { isRootUser } = require('../server/docker');
+  assert.equal(isRootUser(''), true);
+  assert.equal(isRootUser('root'), true);
+  assert.equal(isRootUser('0'), true);
+  assert.equal(isRootUser('0:0'), true);
+  assert.equal(isRootUser('nobody'), false);
+  assert.equal(isRootUser('www-data'), false);
+});
+
+test('parsePorts accepts host:container[/proto] and optional host IP', () => {
+  const { parsePorts, parsePortLine } = require('../server/docker');
+  const a = parsePorts('8080:80\n127.0.0.1:8443:443/tcp\n');
+  assert.deepEqual(a.ExposedPorts, { '80/tcp': {}, '443/tcp': {} });
+  assert.deepEqual(a.PortBindings['80/tcp'], [{ HostPort: '8080' }]);
+  assert.deepEqual(a.PortBindings['443/tcp'], [{ HostIp: '127.0.0.1', HostPort: '8443' }]);
+
+  const v6 = parsePorts(['[::1]:5353:53/udp']);
+  assert.deepEqual(v6.PortBindings['53/udp'], [{ HostIp: '::1', HostPort: '5353' }]);
+
+  assert.equal(parsePortLine('  # comment'), null);
+  assert.throws(() => parsePorts('80'), /host:container/);
+  assert.throws(() => parsePorts('0:80'), /host port/);
+  assert.throws(() => parsePorts('8080:65536'), /container port/);
+  assert.throws(() => parsePorts('8080:80/icmp'), /protocol/);
+  assert.throws(() => parsePorts('999.0.0.1:80:80'), /host IP/);
+  assert.throws(() => parsePorts('::1:80:80'), /brackets/);
+});
+
+test('parseVolumes accepts named volumes and binds, including :ro', () => {
+  const { parseVolumes, parseVolumeLine } = require('../server/docker');
+  assert.deepEqual(parseVolumes('data:/var/lib/app\n/home/app/data:/data:ro\n'), [
+    'data:/var/lib/app',
+    '/home/app/data:/data:ro',
+  ]);
+  assert.equal(parseVolumeLine('./site:/usr/share/nginx/html').bind, true);
+  assert.equal(parseVolumeLine('data:/var').bind, false);
+  assert.throws(() => parseVolumes('/data'), /source:target/);
+  assert.throws(() => parseVolumes('data:relative'), /absolute/);
+  assert.throws(() => parseVolumes('data:/var:foo'), /mode/);
+  assert.throws(() => parseVolumes('bad name:/var'), /source/);
+});
+
+test('parseCreateOptions requires an image and combines ports and volumes', () => {
+  const { parseCreateOptions } = require('../server/docker');
+  assert.throws(() => parseCreateOptions({}), /image is required/);
+  const o = parseCreateOptions({
+    image: 'nginx:alpine',
+    ports: ['8080:80'],
+    volumes: ['data:/usr/share/nginx/html', '/tmp/cache:/cache:ro'],
+  });
+  assert.equal(o.image, 'nginx:alpine');
+  assert.deepEqual(o.binds, ['data:/usr/share/nginx/html', '/tmp/cache:/cache:ro']);
+  assert.deepEqual(o.ports.PortBindings['80/tcp'], [{ HostPort: '8080' }]);
+});

@@ -8,6 +8,8 @@ const compose = require('../compose');
 const ports = require('../ports');
 const jobs = require('../jobs');
 const audit = require('../audit');
+const policy = require('../compose-policy');
+const auth = require('../auth');
 
 const router = express.Router();
 router.use(express.json());
@@ -78,6 +80,7 @@ router.post('/:id/install', wrap(async (req, res) => {
     throw bad(msgs.join('. ') + '. Change the port or pass force=true.', 409);
   }
   const yml = renderYaml(app, cfg);
+  policy.assertSafeFor(req.session, yml, auth);
   await compose.ensureRoot();
   try { await fsp.access(compose.fileOf(name)); throw bad(`Stack "${name}" already exists`, 409); } catch (e) { if (e.status) throw e; }
   await fsp.mkdir(compose.dirOf(name), { recursive: true, mode: 0o700 });

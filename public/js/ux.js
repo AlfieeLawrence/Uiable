@@ -22,6 +22,7 @@ Object.assign(ICON, {
   arrowRight: svg('<path d="M5 12h14M13 6l6 6-6 6"/>'),
   ext: svg('<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'),
   thermo: svg('<path d="M14 14.8V4a2 2 0 0 0-4 0v10.8a4 4 0 1 0 4 0z"/>'),
+  pause: svg('<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>'),
 });
 
 const userKey = (k) => `uiable-${k}:${State.user || ''}`;
@@ -206,10 +207,52 @@ function tabbarHtml(page) {
 function afterRoute(page) {
   Live.stopCpu(); Live.start(); Live.paint();
   Activity.badge();
+  watchDockSpace();
   if (afterRoute.n++ && !openModals.size) { const v = $('#view'); if (v && document.activeElement === document.body) v.focus({ preventScroll: true }); }
   if (page === 'home') Tour.maybeStart();
 }
 afterRoute.n = 0;
+
+/** Measure the visible dock or phone tab bar and set --dock-space so page
+ *  padding, toasts and modals clear it (height + offset + gap + safe area). */
+function syncDockSpace() {
+  const root = document.documentElement;
+  const tab = $('.tabbar');
+  const dock = $('.dock');
+  const tabOn = !!(tab && getComputedStyle(tab).display !== 'none');
+  const el = tabOn ? tab : (dock && getComputedStyle(dock).display !== 'none' ? dock : null);
+  if (!el) {
+    root.style.setProperty('--dock-h', '0px');
+    root.style.setProperty('--dock-space', '0px');
+    return;
+  }
+  const r = el.getBoundingClientRect();
+  const gap = parseFloat(getComputedStyle(root).getPropertyValue('--dock-gap')) || 16;
+  const space = Math.max(0, Math.ceil(window.innerHeight - r.top + gap));
+  root.style.setProperty('--dock-h', Math.round(r.height) + 'px');
+  if (!tabOn) root.style.setProperty('--dock-offset', Math.max(0, Math.round(window.innerHeight - r.bottom)) + 'px');
+  root.style.setProperty('--dock-space', space + 'px');
+}
+function watchDockSpace() {
+  if (!watchDockSpace.ro) {
+    watchDockSpace.ro = new ResizeObserver(() => syncDockSpace());
+    window.addEventListener('resize', syncDockSpace);
+    if (window.visualViewport) visualViewport.addEventListener('resize', syncDockSpace);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) syncDockSpace(); });
+  } else {
+    watchDockSpace.ro.disconnect();
+  }
+  ['.dock', '.tabbar'].forEach((s) => { const el = $(s); if (el) watchDockSpace.ro.observe(el); });
+  syncDockSpace();
+}
+
+
+(function hookRebuildDock() {
+  if (typeof rebuildDock !== 'function' || rebuildDock._dockSpace) return;
+  const orig = rebuildDock;
+  rebuildDock = function () { orig(); watchDockSpace(); };
+  rebuildDock._dockSpace = true;
+})();
 
 document.addEventListener('click', (e) => {
   if (e.target.closest('[data-skip]')) { e.preventDefault(); const v = $('#view'); if (v) v.focus(); return; }
@@ -276,7 +319,15 @@ const Palette = {
         if (running) {
           out.push({ group: 'Containers', label: `Restart ${name}`, icon: 'restart', run: () => ctrAction(c.Id, name, 'restart') });
           out.push({ group: 'Containers', label: `Stop ${name}`, icon: 'stop', run: () => ctrAction(c.Id, name, 'stop') });
-        } else out.push({ group: 'Containers', label: `Start ${name}`, icon: 'play', run: () => ctrAction(c.Id, name, 'start') });
+          out.push({ group: 'Containers', label: `Pause ${name}`, icon: 'pause', run: () => act(null, () => POST(`/docker/containers/${c.Id}/pause`), `Paused ${name}`) });
+        } else if (c.State === 'paused') {
+          out.push({ group: 'Containers', label: `Resume ${name}`, icon: 'play', run: () => act(null, () => POST(`/docker/containers/${c.Id}/unpause`), `Resumed ${name}`) });
+          out.push({ group: 'Containers', label: `Restart ${name}`, icon: 'restart', run: () => act(null, () => POST(`/docker/containers/${c.Id}/restart`), `Restarted ${name}`) });
+          out.push({ group: 'Containers', label: `Stop ${name}`, icon: 'stop', run: () => ctrAction(c.Id, name, 'stop') });
+        } else {
+          out.push({ group: 'Containers', label: `Start ${name}`, icon: 'play', run: () => ctrAction(c.Id, name, 'start') });
+          out.push({ group: 'Containers', label: `Restart ${name}`, icon: 'restart', run: () => act(null, () => POST(`/docker/containers/${c.Id}/restart`), `Restarted ${name}`) });
+        }
       }
     }
     return out;

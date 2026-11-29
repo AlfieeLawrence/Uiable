@@ -163,6 +163,7 @@ function formDlg(title, fields, okLabel = 'Save', { intro = '', handler, onOpen 
     if (f.type === 'hidden') return `<input type="hidden" name="${f.name}" value="${esc(f.value || '')}">`;
     if (f.type === 'checkbox') return `<label class="row" style="margin-bottom:12px"><input type="checkbox" name="${f.name}" ${f.checked ? 'checked' : ''}> ${esc(f.label)}</label>`;
     if (f.type === 'select') return `<label class="field"><span>${esc(f.label)}</span><select name="${f.name}">${f.options.map((o) => `<option ${o === f.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`;
+    if (f.type === 'textarea') return `<label class="field"><span>${esc(f.label)}</span><textarea name="${f.name}" rows="${f.rows || 3}" placeholder="${esc(f.placeholder || '')}" spellcheck="false">${esc(f.value || '')}</textarea></label>`;
     return `<label class="field"><span>${esc(f.label)}</span><input name="${f.name}" type="${f.type || 'text'}" value="${esc(f.value || '')}" placeholder="${esc(f.placeholder || '')}" autocomplete="${f.type === 'password' ? 'new-password' : 'off'}" ${f.pattern ? `pattern="${f.pattern}"` : ''}></label>`;
   }).join('');
   const collect = (m) => { const o = {}; fields.filter((f) => f.type !== 'html').forEach((f) => { const el = $(`[name="${f.name}"]`, m); o[f.name] = f.type === 'checkbox' ? el.checked : el.value; }); return o; };

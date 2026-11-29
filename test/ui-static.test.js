@@ -47,3 +47,54 @@ test('1.2.8 UI: scripts loaded in order, no inline handlers (CSP), key behaviour
   assert.match(css, /:focus-visible \{ outline: 2px solid var\(--accent\)/);
   assert.match(css, /\.tabbar \{ display: grid;/);
 });
+
+test('Docker list shows all states, a state filter, and the right actions', () => {
+  const docker = read('js/docker.js');
+  const container = read('js/container.js');
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server', 'docker.js'), 'utf8');
+  assert.match(server, /\/containers\/json\?all=1/, 'list uses Docker all=1 so exited/created/paused/dead are included');
+  assert.match(server, /filter\(\(c\) => c\.State === 'running'\)/, 'stats-summary only fetches running containers');
+  assert.match(docker, /\['all', 'All'\], \['running', 'Running'\], \['stopped', 'Stopped'\]/);
+  assert.match(docker, /data-cfilter="\$\{id\}"/);
+  assert.match(docker, /stateFilter = 'all'/, 'filter defaults to All');
+  assert.match(docker, /ctr-status/);
+  assert.match(docker, /c\.Status \|\| c\.State/);
+  assert.match(docker, /btn\('pause', 'Pause', 'pause'\)/);
+  assert.match(docker, /btn\('unpause', 'Resume', 'play'\)/);
+  assert.match(docker, /btn\('start', 'Start', 'play'\) \+ btn\('restart', 'Restart', 'restart'\)/, 'stopped containers get Start and Restart');
+  assert.match(docker, /btn\('restart', 'Restart', 'restart'\) \+ btn\('stop', 'Stop', 'stop'\) \+ btn\('pause', 'Pause', 'pause'\)/, 'running containers get Stop, Restart and Pause');
+  assert.match(docker, /typedConfirm\(\{ title: `Remove \$\{name\}\?`/);
+  assert.match(container, /data-ha="pause"/);
+  assert.match(container, /data-ha="unpause"/);
+  assert.match(container, /data-ha="restart"/);
+  assert.match(container, /data-ha="start"/);
+  assert.match(read('js/ux.js'), /pause: svg\(/);
+  assert.match(read('js/ux.js'), /Pause \$\{name\}/);
+  assert.match(read('js/ux.js'), /Restart \$\{name\}/);
+  assert.match(read('js/home.js'), /label: 'Restart'/);
+  assert.match(read('style.css'), /\.ctr-status \{/);
+  assert.match(read('style.css'), /\.ctr-group \{/);
+});
+
+test('dock/tab bar clearance: measured --dock-space is used for page, toasts and modals', () => {
+  const css = read('style.css');
+  const ux = read('js/ux.js');
+  const html = read('index.html');
+  assert.match(html, /viewport-fit=cover/);
+  assert.match(css, /--dock-h:/);
+  assert.match(css, /--dock-offset:/);
+  assert.match(css, /--dock-gap:/);
+  assert.match(css, /--dock-space: calc\(var\(--dock-h\) \+ var\(--dock-offset\) \+ var\(--dock-gap\) \+ var\(--sab\)\)/);
+  assert.match(css, /\.page \{[^}]*padding: 22px 22px var\(--dock-space\)/);
+  assert.match(css, /scroll-padding-bottom: var\(--dock-space\)/);
+  assert.match(css, /#toasts \{[^}]*bottom: var\(--dock-space\)/);
+  assert.match(css, /\.modal-bg \{[^}]*max\(20px, var\(--dock-space\)\)/);
+  assert.match(css, /\.dock \{[^}]*bottom: calc\(var\(--dock-offset\) \+ var\(--sab\)\)/);
+  assert.match(ux, /function syncDockSpace\(\)/);
+  assert.match(ux, /function watchDockSpace\(\)/);
+  assert.match(ux, /window\.innerHeight - r\.top/);
+  assert.match(ux, /setProperty\('--dock-space'/);
+  assert.match(ux, /watchDockSpace\(\)/);
+  assert.match(ux, /ResizeObserver/);
+  assert.match(ux, /rebuildDock = function \(\) \{ orig\(\); watchDockSpace\(\); \}/);
+});

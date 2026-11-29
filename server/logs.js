@@ -111,36 +111,66 @@ async function follow(ws, url) {
     return;
   }
   if (source.startsWith('container:')) {
-    // poll docker logs since last timestamp every 2s while the socket is open
     const id = source.slice(10);
-    let since = Math.floor(Date.now() / 1000) - 5;
-    const tick = async () => {
-      if (ws.readyState !== 1) return;
-      try {
-        const http = require('http');
-        const buf = await new Promise((resolve, reject) => {
-          const req = http.request({ socketPath: docker.SOCK, path: `/containers/${encodeURIComponent(id)}/logs?stdout=1&stderr=1&timestamps=1&since=${since}`, method: 'GET' }, (res) => {
-            const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('end', () => resolve(Buffer.concat(chunks)));
-          });
-          req.on('error', reject); req.end();
-        });
-        // demux frames
-        let i = 0, out = '';
-        while (i + 8 <= buf.length) {
-          const len = buf.readUInt32BE(i + 4);
-          out += buf.slice(i + 8, i + 8 + len).toString('utf8');
-          i += 8 + len;
+    if (!/^[\w.\-]+$/.test(id)) { ws.close(1008, 'bad container id'); return; }
+    const tail = Math.min(5000, Math.max(1, Number(url.searchParams.get('tail') || 200)));
+    const ts = url.searchParams.get('timestamps') !== '0';
+    const http = require('http');
+    let buf = Buffer.alloc(0);
+    const flush = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const looksMux = buf.length >= 8 && (buf[0] === 0 || buf[0] === 1 || buf[0] === 2) && buf[1] === 0 && buf[2] === 0 && buf[3] === 0;
+      let out = '';
+      if (!looksMux) { out = buf.toString('utf8'); buf = Buffer.alloc(0); }
+      else {
+        while (buf.length >= 8) {
+          const len = buf.readUInt32BE(4);
+          if (buf.length < 8 + len) break;
+          out += buf.slice(8, 8 + len).toString('utf8');
+          buf = buf.slice(8 + len);
         }
-        if (out) {
-          since = Math.floor(Date.now() / 1000);
-          let lines = out.split('\n').filter(Boolean);
-          if (q) { const ql = q.toLowerCase(); lines = lines.filter((l) => l.toLowerCase().includes(ql)); }
-          if (lines.length && ws.readyState === 1) ws.send(lines.join('\n') + '\n');
-        }
-      } catch (e) { if (ws.readyState === 1) ws.send(`[error] ${e.message}\n`); }
-      if (ws.readyState === 1) setTimeout(tick, 2000);
+      }
+      if (!out) return;
+      let text = out;
+      if (q) {
+        const ql = q.toLowerCase();
+        text = out.split('\n').filter((l) => !l || l.toLowerCase().includes(ql)).join('\n');
+        if (out.endsWith('\n') && !text.endsWith('\n')) text += '\n';
+      }
+      if (text && ws.readyState === 1) ws.send(text);
     };
-    tick();
+    const req = http.request({
+      socketPath: docker.SOCK,
+      path: `/containers/${encodeURIComponent(id)}/logs?stdout=1&stderr=1&follow=1&timestamps=${ts ? 1 : 0}&tail=${tail}`,
+      method: 'GET',
+    }, (res) => {
+      res.on('data', (c) => flush(c));
+      res.on('end', () => { if (ws.readyState === 1) ws.close(); });
+    });
+    req.on('error', (e) => { if (ws.readyState === 1) { try { ws.send('[error] ' + e.message + '\n'); } catch (_) {} ws.close(); } });
+    const kill = () => { try { req.destroy(); } catch (_) {} };
+    ws.on('close', kill);
+    req.end();
+    return;
+  }
+  if (source.startsWith('file:')) {
+    const fp = source.slice(5);
+    if (!fp.startsWith('/var/log/') || fp.includes('..')) { ws.close(1008, 'only files under /var/log'); return; }
+    const [c, a] = host.hostSpawnArgs('tail', ['-n', '80', '-F', fp]);
+    const { spawn } = require('child_process');
+    const child = spawn(c, a, { env: host.hostEnv() });
+    const send = (d) => {
+      let text = d.toString();
+      if (q) {
+        const ql = q.toLowerCase();
+        text = text.split('\n').filter((l) => !l || l.toLowerCase().includes(ql)).join('\n');
+      }
+      if (text && ws.readyState === 1) ws.send(text);
+    };
+    child.stdout.on('data', send);
+    child.stderr.on('data', send);
+    const kill = () => { try { child.kill('SIGTERM'); } catch (_) {} };
+    ws.on('close', kill); child.on('close', () => { if (ws.readyState === 1) ws.close(); });
     return;
   }
   ws.close(1008, 'unsupported source for follow');

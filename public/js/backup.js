@@ -19,9 +19,10 @@ Pages.backup = (el) => {
           <td><b>${esc(p.name)}</b></td><td class="mono">${esc(p.kind)}</td>
           <td class="mono small">${esc(p.source)}</td><td class="mono small">${esc(p.dest)}</td>
           <td class="muted small">${p.hasPassword || (p.secrets && p.secrets.resticPassword) ? 'password ✓' : '—'}</td>
-          <td class="muted small">${p.lastRun ? esc(fmtDate(p.lastRun)) : '—'} ${p.lastStatus ? esc(p.lastStatus) : ''}</td>
+          <td class="muted small">${p.lastRun ? esc(fmtDate(p.lastRun)) : '—'} ${p.lastStatus === 'failed' ? '<span class="chip warn">failed</span>' : (p.lastStatus ? esc(p.lastStatus) : '')}${p.lastError ? ' · ' + esc(p.lastError) : ''}${p.schedule ? '<div class="muted">schedule ' + esc(typeof p.schedule === 'object' ? JSON.stringify(p.schedule) : p.schedule) + '</div>' : ''}</td>
           <td class="row"><button class="sm primary" data-run="${esc(p.id)}">Run</button>
-            ${p.kind === 'restic' ? `<button class="sm" data-setpw="${esc(p.id)}">Set password</button><button class="sm" data-snap="${esc(p.id)}">Snapshots</button>` : ''}
+            ${p.kind === 'restic' ? `<button class="sm" data-setpw="${esc(p.id)}">Set password</button><button class="sm" data-snap="${esc(p.id)}">Snapshots</button><button class="sm" data-init="${esc(p.id)}">Init repo</button>` : ''}
+            <button class="sm" data-sched="${esc(p.id)}">Schedule</button>
             <button class="sm danger" data-del="${esc(p.id)}">Delete</button></td>
         </tr>`).join('') || '<tr><td colspan="7" class="empty">No backup profiles yet</td></tr>'}
         </tbody></table></div></div>`;
@@ -49,9 +50,14 @@ Pages.backup = (el) => {
         { name: 'dest', label: 'Destination (restic repo or rsync target)', value: '' },
         { name: 'password', label: 'Restic password (stored encrypted)', type: 'password', value: '' },
         { name: 'passphrase', label: 'Secrets passphrase (if locked)', type: 'password', value: '' },
+        { name: 'schedule', label: 'Schedule (empty = off; 03:00 daily, minutes interval, or cron)', value: '' },
+        { name: 'keepDaily', label: 'Keep daily (restic retention, optional)', value: '' },
+        { name: 'keepLast', label: 'Keep last N (optional)', value: '' },
       ], 'Create');
       if (!f) return;
-      await act(null, () => POST('/backup', f), 'Profile created');
+      const body = Object.assign({}, f);
+      if (f.keepDaily || f.keepLast) body.retention = { keepDaily: Number(f.keepDaily) || undefined, keepLast: Number(f.keepLast) || undefined };
+      await act(null, () => POST('/backup', body), 'Profile created');
       return load();
     }
     const setpw = e.target.closest('[data-setpw]');
@@ -71,11 +77,47 @@ Pages.backup = (el) => {
       if (j && j.job) await watchJob(j.job, 'Backup');
       return load();
     }
+    const initb = e.target.closest('[data-init]');
+    if (initb) {
+      const j = await act(initb, () => POST('/backup/' + encodeURIComponent(initb.dataset.init) + '/init'));
+      if (j && j.job) await watchJob(j.job, 'Init repo');
+      return load();
+    }
+    const schedBtn = e.target.closest('[data-sched]');
+    if (schedBtn) {
+      const f = await formDlg('Backup schedule & retention', [
+        { name: 'schedule', label: 'Schedule (empty = off; 03:00, interval minutes, or 5-field cron)', value: '' },
+        { name: 'keepDaily', label: 'Keep daily', value: '7' },
+        { name: 'keepWeekly', label: 'Keep weekly', value: '4' },
+        { name: 'keepLast', label: 'Keep last N', value: '' },
+      ], 'Save');
+      if (!f) return;
+      const retention = {};
+      if (f.keepDaily) retention.keepDaily = Number(f.keepDaily);
+      if (f.keepWeekly) retention.keepWeekly = Number(f.keepWeekly);
+      if (f.keepLast) retention.keepLast = Number(f.keepLast);
+      await act(null, () => api('PUT', '/backup/' + encodeURIComponent(schedBtn.dataset.sched), { schedule: f.schedule || null, retention }), 'Schedule saved');
+      return load();
+    }
     const snap = e.target.closest('[data-snap]');
     if (snap) {
-      const r = await GET('/backup/' + encodeURIComponent(snap.dataset.snap) + '/snapshots');
-      modal({ title: 'Snapshots', wide: true, body: `<pre class="mono small">${esc(JSON.stringify(r.snapshots || [], null, 2))}</pre>` });
-      return;
+      const id = snap.dataset.snap;
+      const r = await GET('/backup/' + encodeURIComponent(id) + '/snapshots');
+      const snaps = r.snapshots || [];
+      const list = snaps.map((s) => `${s.short_id || s.id}  ${s.time || ''}`).join('\n') || '(none)';
+      const f = await formDlg('Snapshots / restore', [
+        { type: 'html', html: `<pre class="mono small out">${esc(list)}</pre>` },
+        { name: 'snapshot', label: 'Snapshot id to restore (or latest)', value: (snaps[0] && (snaps[0].short_id || snaps[0].id)) || 'latest' },
+        { name: 'target', label: 'Restore to path', value: '' },
+        { name: 'confirm', label: 'Type the profile name to confirm restore', value: '' },
+      ], 'Restore');
+      if (!f || !f.target) {
+        if (!f) return;
+        return;
+      }
+      const j = await act(null, () => POST('/backup/' + encodeURIComponent(id) + '/restore', f));
+      if (j && j.job) await watchJob(j.job, 'Restore');
+      return load();
     }
     const del = e.target.closest('[data-del]');
     if (del) {

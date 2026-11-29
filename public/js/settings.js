@@ -476,20 +476,75 @@ Settings.power = (b) => {
 
 Settings.about = async (b) => {
   const s = Stats.last || await GET('/stats').catch(() => null);
+  const ssh = await GET('/ssh-health').catch(() => null);
   b.innerHTML = `<div class="card section"><div class="card-title">${ICON.info} About</div><div class="kv">
       <div>Uiable version</div><div>${esc(State.version)}</div><div>Build</div><div><span class="mono">${esc(State.build || '–')}</span>${State.buildDate ? ' · ' + esc(new Date(State.buildDate).toLocaleString()) : ''}</div><div>Signed in as</div><div>${esc(State.user)}</div>
       ${s ? `<div>Host</div><div>${esc(s.info.hostname)}</div><div>OS</div><div>${esc(s.info.os)}</div><div>Kernel</div><div>${esc(s.info.kernel)} (${esc(s.info.arch)})</div><div>Mode</div><div>${s.info.mode === 'nsenter' ? 'Docker container → host namespaces' : 'Running directly on host'}</div>` : ''}
     </div></div>
     <div class="card section"><div class="card-title">${ICON.shield} Security</div>
       <p>Uiable has <b>full root access</b> to this server: anyone who can sign in can read any file, run any command, and manage users and containers.</p>
-      <ul class="muted"><li>Keep it bound to <span class="mono">127.0.0.1</span> and reach it through an SSH tunnel.</li><li>Use a strong dashboard password; sessions are HttpOnly SameSite cookies with CSRF tokens.</li><li>Failed sign-ins are rate limited (10 per 15 minutes per address).</li></ul>
-      <button data-logout>${ICON.logout} Sign out</button></div>`;
+      <ul class="muted"><li>Keep it bound to <span class="mono">127.0.0.1</span> and reach it through an SSH tunnel.</li><li>Use a strong dashboard password; sessions are HttpOnly SameSite cookies with CSRF tokens. Review devices under Settings → Security.</li><li>Failed sign-ins are rate limited (10 per 15 minutes per address).</li><li>The first-run setup token is always printed in the server log; it is required when Uiable is bound beyond localhost, or when <span class="mono">UIABLE_REQUIRE_SETUP_TOKEN=1</span> is set.</li></ul>
+      ${ssh ? `<div style="margin:12px 0 0" class="notice ${ssh.status === 'fail' ? '' : ssh.status === 'ok' ? 'info' : ''}"><b>SSH hardening:</b> ${esc(ssh.message || ssh.status)} <span class="chip ${ssh.status === 'ok' ? 'ok' : ssh.status === 'fail' ? 'warn' : ''}">${esc(ssh.status)}</span>${ssh.details && ssh.details.length ? '<div class="muted small">' + ssh.details.map((d) => esc(d)).join(' · ') + '</div>' : ''}</div>` : ''}
+      <button data-logout>${ICON.logout} Sign out</button></div>
+    ${can('admin') ? `<div class="card section"><div class="card-title">${ICON.shield} Export &amp; import settings</div>
+      <p class="muted">Download features, Linux-linking options, alert rules/channels, and backup profiles. Users, sessions, API tokens and 2FA are never included. Secrets (SMTP passwords, bot tokens, webhooks) are only included in an <b>encrypted</b> export, protected with a passphrase you choose (OpenSSL AES-256-CBC + PBKDF2, same as the secrets store). Appearance/theme stays in this browser only.</p>
+      <div class="row wrap"><button data-export>Export</button><button data-export-sec>Export with secrets…</button>
+        <label class="btn sm" style="cursor:pointer">Import<input type="file" accept="application/json,.json" data-import hidden></label></div>
+    </div>` : ''}`;
   $('[data-logout]', b).onclick = logout;
+  const downloadJson = (name, obj) => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' }));
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
+  const exp = $('[data-export]', b);
+  if (exp) exp.onclick = async () => {
+    const data = await act(null, () => GET('/settings/export'));
+    if (data) { downloadJson('uiable-settings.json', data); toast('Settings exported'); }
+  };
+  const exps = $('[data-export-sec]', b);
+  if (exps) exps.onclick = async () => {
+    const f = await formDlg('Export settings with secrets', [
+      { name: 'passphrase', label: 'Passphrase', type: 'password' },
+      { name: 'confirm', label: 'Confirm passphrase', type: 'password' },
+    ], 'Export', { handler: async (v) => { if (!v.passphrase) throw new Error('Enter a passphrase'); if (v.passphrase !== v.confirm) throw new Error('Passphrases do not match'); } });
+    if (!f) return;
+    const data = await act(null, () => POST('/settings/export', { secrets: true, passphrase: f.passphrase }));
+    if (data) { downloadJson('uiable-settings.enc.json', data); toast('Encrypted settings exported'); }
+  };
+  const imp = $('[data-import]', b);
+  if (imp) imp.onchange = async () => {
+    const file = imp.files && imp.files[0];
+    imp.value = '';
+    if (!file) return;
+    let parsed;
+    try { parsed = JSON.parse(await file.text()); } catch (_) { toast('That file is not valid JSON', true); return; }
+    if (!parsed || (parsed.kind !== 'uiable-settings' && parsed.kind !== 'uiable-settings-enc')) {
+      toast('Not a Uiable settings export', true); return;
+    }
+    let passphrase = '';
+    if (parsed.kind === 'uiable-settings-enc') {
+      const f = await formDlg('Import encrypted settings', [{ name: 'passphrase', label: 'Passphrase', type: 'password' }], 'Import');
+      if (!f) return;
+      passphrase = f.passphrase;
+    } else if (!await confirmDlg('Import these settings?', 'This updates features, Linux-linking options, alert configuration and backup profiles. It does not change accounts, sessions or API tokens.', { okLabel: 'Import' })) return;
+    const body = parsed.kind === 'uiable-settings-enc' ? { payload: parsed, passphrase } : { payload: parsed };
+    const r = await act(null, () => POST('/settings/import', body), 'Settings imported');
+    if (r) reloadSection();
+  };
 };
 
 
 Settings.security = async (b) => {
-  const info = await GET('/account/2fa');
+  const [info, ses] = await Promise.all([GET('/account/2fa'), GET('/sessions')]);
+  const sessRows = (ses.sessions || []).map((s) => `<tr>
+      <td>${esc(s.device || 'Unknown device')}${s.current ? ' <span class="chip ok">this device</span>' : ''}${s.username && s.username !== State.user ? ' <span class="muted small">· ' + esc(s.username) + '</span>' : ''}</td>
+      <td class="mono small">${esc(s.ip || '—')}</td>
+      <td class="muted small">${s.lastSeen ? esc(fmtDate(s.lastSeen)) : '—'}</td>
+      <td>${s.current ? '' : `<button class="sm danger" data-rev="${esc(s.id)}">Revoke</button>`}</td>
+    </tr>`).join('');
   b.innerHTML = `<div class="card section"><div class="card-title">${ICON.lock} Two-factor authentication</div>
     <p class="muted">Optional TOTP (Google Authenticator, 1Password, etc.). When enabled, signing in needs a 6-digit code or a backup code.</p>
     <p>Status: ${info.enabled ? '<span class="chip ok">enabled</span> · ' + info.backupRemaining + ' backup codes left' : '<span class="chip plain">disabled</span>'}</p>
@@ -497,7 +552,14 @@ Settings.security = async (b) => {
       ? `<button class="danger" data-dis>Disable 2FA</button><button data-regen>Regenerate backup codes</button>`
       : `<button class="primary" data-en>Enable 2FA</button>`}</div></div>
     <div class="card section"><div class="card-title">${ICON.key} Change my password</div>
-      <button data-mypw>Change password</button></div>`;
+      <button data-mypw>Change password</button></div>
+    <div class="card section"><div class="card-title">${ICON.lock} Signed-in devices</div>
+      <p class="muted">Sessions on this account. Revoke a device you don't recognise, or sign out everywhere.</p>
+      ${(ses.sessions || []).length
+        ? `<div class="table-wrap"><table><thead><tr><th>Device</th><th>IP</th><th>Last seen</th><th></th></tr></thead><tbody>${sessRows}</tbody></table></div>`
+        : '<p class="muted">No sessions listed.</p>'}
+      <div class="row wrap" style="margin-top:12px"><button data-rev-others>Sign out other devices</button><button class="danger" data-rev-all>Sign out everywhere</button></div>
+    </div>`;
   b.onclick = async (e) => {
     if (e.target.closest('[data-mypw]')) {
       const f = await formDlg('Change password', [{ name: 'current', label: 'Current password', type: 'password' }, { name: 'password', label: 'New password', type: 'password' }, { name: 'confirm', label: 'Confirm', type: 'password' }], 'Change', {
@@ -534,6 +596,25 @@ Settings.security = async (b) => {
       const r = await act(null, () => POST('/account/2fa/backup', f));
       if (r) await modal({ title: 'New backup codes', body: `<pre class="out">${esc(r.backupCodes.join('\n'))}</pre>`, buttons: [{ label: 'Done', cls: 'primary', value: true }] });
       reloadSection();
+      return;
+    }
+    const rev = e.target.closest('[data-rev]');
+    if (rev) {
+      await act(null, () => DEL('/sessions/' + encodeURIComponent(rev.dataset.rev)), 'Session revoked');
+      reloadSection();
+      return;
+    }
+    if (e.target.closest('[data-rev-others]')) {
+      if (!await confirmDlg('Sign out other devices?', 'This account stays signed in here. Every other session is revoked.', { okLabel: 'Sign out others' })) return;
+      const r = await act(null, () => POST('/sessions/revoke-others'), 'Other devices signed out');
+      if (r) reloadSection();
+      return;
+    }
+    if (e.target.closest('[data-rev-all]')) {
+      if (!await confirmDlg('Sign out everywhere?', 'This signs you out on this device as well. You will need to sign in again.', { okLabel: 'Sign out everywhere', danger: true })) return;
+      await act(null, () => POST('/sessions/revoke-all'));
+      toast('Signed out everywhere');
+      setTimeout(boot, 400);
     }
   };
 };
@@ -555,6 +636,11 @@ Settings.alerts = async (b) => {
         return `<label class="row"><input type="checkbox" data-rule="${k}" ${r.enabled ? 'checked' : ''}> ${k.toUpperCase()} above <input type="number" data-above="${k}" value="${esc(String(r.above ?? 90))}" style="width:70px"> ${k === 'temp' ? '°C' : '%'} ${r.forMinutes != null ? `for <input type="number" data-for="${k}" value="${esc(String(r.forMinutes))}" style="width:60px"> min` : ''}</label>`;
       }).join('')}
       <label class="row"><input type="checkbox" data-rule="containerDown" ${(s.rules && s.rules.containerDown && s.rules.containerDown.enabled) ? 'checked' : ''}> Container down</label>
+      ${['raid','scrub','backup','update','bruteForce','fail2ban','ssl','containerHealth'].map((k) => {
+        const r = (s.rules && s.rules[k]) || {};
+        const labels = { raid: 'Degraded RAID / ZFS', scrub: 'Failed ZFS scrub', backup: 'Backup failure', update: 'Self-update success/failure', bruteForce: 'Brute-force logins', fail2ban: 'fail2ban ban spike', ssl: 'Expiring TLS certificate', containerHealth: 'Unhealthy / restart-loop containers' };
+        return '<label class="row"><input type="checkbox" data-rule="' + k + '" ' + (r.enabled !== false ? 'checked' : '') + '> ' + labels[k] + '</label>';
+      }).join('')}
     </div>
     <div class="card-title" style="margin-top:16px">Channels</div>
     <div class="grid cols-2">
@@ -594,9 +680,10 @@ Settings.alerts = async (b) => {
     try {
       const h = await GET('/alerts/history?limit=40');
       const ev = h.events || [];
-      hb.innerHTML = ev.length ? `<div class="table-wrap"><table><thead><tr><th>When</th><th>Key</th><th>Title</th><th>Result</th></tr></thead><tbody>
-        ${ev.map((e) => `<tr><td class="muted small">${esc(fmtDate(e.t))}</td><td class="mono small">${esc(e.key)}</td><td>${esc(e.title)}</td><td class="muted small">${esc((e.results || []).join(', '))}</td></tr>`).join('')}
-      </tbody></table></div>` : '<span class="muted">No alerts fired yet</span>';
+      hb.innerHTML = ev.length ? `<div class="table-wrap"><table><thead><tr><th>When</th><th>Key</th><th>Title</th><th>Ack</th></tr></thead><tbody>
+        ${ev.map((e) => `<tr><td class="muted small">${esc(fmtDate(e.t))}</td><td class="mono small">${esc(e.key)}</td><td>${esc(e.title)}</td><td>${e.acked ? '<span class="chip ok">acked</span>' : `<button class="sm" data-ack="${esc(e.id)}">Ack</button>`}</td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="row wrap" style="margin-top:8px"><button class="sm" data-ack-all>Acknowledge all</button></div>` : '<span class="muted">No alerts fired yet</span>';
     } catch (e) { hb.textContent = e.message; }
   };
   loadHist();
@@ -609,9 +696,12 @@ b.onclick = async (e) => {
       if (r) toast(JSON.stringify(r.results || r));
       return;
     }
+    const ack = e.target.closest('[data-ack]');
+    if (ack) { await act(ack, () => POST('/alerts/events/' + encodeURIComponent(ack.dataset.ack) + '/ack'), 'Acknowledged'); loadHist(); return; }
+    if (e.target.closest('[data-ack-all]')) { await act(null, () => POST('/alerts/acknowledge', { all: true }), 'All acknowledged'); loadHist(); return; }
     if (!e.target.closest('[data-save]')) return;
     const rules = {};
-    for (const k of ['cpu','mem','disk','temp','containerDown']) {
+    for (const k of ['cpu','mem','disk','temp','containerDown','raid','scrub','backup','update','bruteForce','fail2ban','ssl','containerHealth']) {
       rules[k] = { enabled: !!$(`[data-rule="${k}"]`, b)?.checked };
       const above = $(`[data-above="${k}"]`, b); if (above) rules[k].above = Number(above.value);
       const fr = $(`[data-for="${k}"]`, b); if (fr) rules[k].forMinutes = Number(fr.value);

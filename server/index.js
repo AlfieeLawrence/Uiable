@@ -17,7 +17,9 @@ const jobs = require('./jobs');
 const backup = require('./backup');
 const integrity = require('./integrity');
 const secrets = require('./secrets');
+const composePolicy = require('./compose-policy');
 const wireguard = require('./wireguard');
+const settingsXfer = require('./settings-xfer');
 
 const PORT = Number(process.env.UIABLE_PORT || process.env.PORT || 8080);
 const BIND = process.env.UIABLE_BIND || '127.0.0.1';
@@ -66,14 +68,19 @@ app.get('/api/state', (req, res) => {
     needsBinding: s ? !!((auth.listUsers().find((a) => a.username === s.username) || {}).needsBinding) : false,
     features: auth.features(),
     csrf: s ? s.csrf : null, version: VERSION, build: app.locals.BUILD, buildDate: BUILD_INFO.date, roles: auth.ROLE_NAMES,
+    setupTokenRequired: auth.needsSetup() ? auth.setupTokenRequired(BIND) : false,
   });
 });
 
 app.post('/api/setup', express.json(), wrap(async (req, res) => {
   if (!auth.sameOrigin(req)) return res.status(403).json({ error: 'Bad origin' });
   if (!auth.needsSetup()) return res.status(409).json({ error: 'Setup has already been completed' });
+  if (!auth.consumeSetupToken(req.body && req.body.setupToken, BIND)) {
+    return res.status(403).json({ error: 'Setup token required. It is printed in the server log and stored in the data directory as setup.token.' });
+  }
   await auth.createUser(String(req.body.username || '').trim(), req.body.password, 'admin');
-  const csrf = auth.createSession(res, String(req.body.username).trim());
+  auth.clearSetupToken();
+  const csrf = auth.createSession(res, String(req.body.username).trim(), req);
   req.auditUser = String(req.body.username).trim();
   audit.write({ user: req.auditUser, action: 'auth.setup', ip: req.socket.remoteAddress });
   res.json({ ok: true, user: String(req.body.username).trim(), role: 'admin', csrf });
@@ -94,7 +101,7 @@ app.post('/api/login', express.json(), wrap(async (req, res) => {
     return res.json({ ok: true, twoFactor: true, ticket });
   }
   auth.clearFailures(ip);
-  const csrf = auth.createSession(res, u.username);
+  const csrf = auth.createSession(res, u.username, req);
   audit.write({ user: u.username, action: 'auth.login', ip, details: { role: u.role } });
   res.json({ ok: true, user: u.username, role: u.role, csrf });
 }));
@@ -115,7 +122,7 @@ app.post('/api/login/2fa', express.json(), wrap(async (req, res) => {
   }
   auth.dropTicket(req.body.ticket);
   auth.clearFailures(ip);
-  const csrf = auth.createSession(res, u.username);
+  const csrf = auth.createSession(res, u.username, req);
   audit.write({ user: u.username, action: 'auth.login', ip, details: { role: u.role, method: v.method } });
   res.json({ ok: true, user: u.username, role: u.role, csrf, backupRemaining: v.remaining });
 }));
@@ -132,11 +139,13 @@ const api = express.Router();
 api.use(auth.requireAuth);
 api.use(audit.middleware);
 
-// Jobs (any authenticated user can watch a job they can see)
+// Jobs: only the owner or an admin can read a job's output
 api.get('/jobs/:id', (req, res) => {
   const j = jobs.get(req.params.id);
   if (!j) return res.status(404).json({ error: 'No such job' });
-  // viewers can see job output for transparency of long ops they triggered indirectly
+  if (j.user !== req.session.username && !auth.atLeast(req.session.role, 'admin')) {
+    return res.status(404).json({ error: 'No such job' });
+  }
   res.json(jobs.view(j));
 });
 
@@ -166,7 +175,9 @@ api.get('/activity', wrap(async (req, res) => {
   });
   res.json({ items, now: Date.now() });
 }));
+api.get('/ssh-health', wrap(async (req, res) => res.json(await require('./ssh-health').check())));
 api.get('/setup-checklist', wrap(async (req, res) => {
+
   const isAdmin = auth.atLeast(req.session.role, 'admin');
   const me = auth.listUsers().find((u) => u.username === req.session.username) || {};
   const rec = auth.findUser(req.session.username) || {};
@@ -336,12 +347,84 @@ api.post('/account/2fa/backup', express.json(), wrap(async (req, res) => {
 
 // -------- docker: operator+ write, viewer read
 api.use('/docker', auth.rw('viewer', 'operator'));
+
+// -------- Sessions (list / revoke / sign out everywhere)
+api.get('/sessions', (req, res) => {
+  const all = String(req.query.all || '') === '1' && auth.atLeast(req.session.role, 'admin');
+  res.json({ sessions: auth.listSessions(req.session.username, { currentKey: req.session.key, all }) });
+});
+api.delete('/sessions/:id', (req, res) => {
+  const out = auth.revokeSession(req.params.id, {
+    username: req.session.username, isAdmin: auth.atLeast(req.session.role, 'admin'), currentKey: req.session.key,
+  });
+  if (out.current) auth.destroySession(req, res);
+  audit.write({ user: req.session.username, role: req.session.role, ip: req.socket.remoteAddress, action: 'auth.session.revoke', ok: true, details: { id: req.params.id, current: !!out.current } });
+  res.json(out);
+});
+api.post('/sessions/revoke-others', (req, res) => {
+  const out = auth.revokeOtherSessions(req.session.username, req.session.key);
+  audit.write({ user: req.session.username, role: req.session.role, ip: req.socket.remoteAddress, action: 'auth.session.revoke-others', ok: true, details: { revoked: out.revoked } });
+  res.json(out);
+});
+api.post('/sessions/revoke-all', (req, res) => {
+  const out = auth.revokeAllSessions(req.session.username);
+  auth.destroySession(req, res);
+  audit.write({ user: req.session.username, role: req.session.role, ip: req.socket.remoteAddress, action: 'auth.session.revoke-all', ok: true, details: { revoked: out.revoked } });
+  res.json(out);
+});
+
+// -------- Settings export / import (admin). Plain export never includes secrets.
+api.get('/settings/export', auth.role('admin'), (req, res) => {
+  const payload = settingsXfer.buildPayload({ includeSecrets: false });
+  res.setHeader('Content-Disposition', 'attachment; filename="uiable-settings.json"');
+  res.json(payload);
+});
+api.post('/settings/export', auth.role('admin'), express.json({ limit: '1mb' }), wrap(async (req, res) => {
+  const includeSecrets = !!(req.body && req.body.secrets);
+  const passphrase = req.body && req.body.passphrase;
+  if (includeSecrets && !passphrase) return res.status(400).json({ error: 'A passphrase is required to export secrets' });
+  const payload = settingsXfer.buildPayload({ includeSecrets });
+  const body = includeSecrets ? await settingsXfer.encryptEnvelope(payload, passphrase) : payload;
+  const name = includeSecrets ? 'uiable-settings.enc.json' : 'uiable-settings.json';
+  res.setHeader('Content-Disposition', 'attachment; filename="' + name + '"');
+  audit.write({ user: req.session.username, role: req.session.role, ip: req.socket.remoteAddress, action: 'settings.export', ok: true, details: { secrets: !!includeSecrets } });
+  res.json(body);
+}));
+api.post('/settings/import', auth.role('admin'), express.json({ limit: '2mb' }), wrap(async (req, res) => {
+  const body = req.body || {};
+  let payload = body.payload && typeof body.payload === 'object' ? body.payload : body;
+  let includeSecrets = !!body.includeSecrets;
+  if (payload && payload.kind === settingsXfer.KIND_ENC) {
+    payload = await settingsXfer.decryptEnvelope(payload, body.passphrase);
+    includeSecrets = true;
+  }
+  const result = await settingsXfer.applyPayload(payload, { includeSecrets });
+  audit.write({ user: req.session.username, role: req.session.role, ip: req.socket.remoteAddress, action: 'settings.import', ok: true, details: { settings: result.settings, alerts: result.alerts, backups: result.backups, secrets: !!includeSecrets } });
+  res.json(Object.assign({ ok: true }, result));
+}));
+
 api.get('/docker/status', wrap(async (req, res) => {
   if (!docker.available()) return res.json({ available: false, message: `No Docker/Podman socket (tried docker.sock and podman.sock). Mount the engine socket into the container.` });
   try { const i = await docker.info(); res.json({ available: true, engine: docker.engine(), socket: docker.SOCK, version: i.ServerVersion, containers: i.Containers, running: i.ContainersRunning, images: i.Images }); }
   catch (e) { res.json({ available: false, message: e.message }); }
 }));
 api.get('/docker/containers', wrap(async (req, res) => res.json({ containers: await docker.containers(), self: process.env.HOSTNAME || '' })));
+api.post('/docker/containers', express.json(), wrap(async (req, res) => {
+  const parsed = docker.parseCreateOptions(req.body || {});
+  const issues = composePolicy.issuesFromHostConfig({ Privileged: parsed.privileged, Binds: parsed.binds }, []);
+  if (issues.length && !auth.atLeast(req.session.role, 'admin')) {
+    throw Object.assign(new Error(
+      'Creating this container needs an admin: ' + issues.join(', ') + '. Operators cannot bind the host root or sensitive paths.'
+    ), { status: 403, issues });
+  }
+  const job = jobs.runFn('Create ' + (parsed.name || parsed.image || 'container'), req.session.username, async (log) => {
+    const created = await docker.createFromBody(req.body || {}, log);
+    log('Created ' + (created && created.Id ? created.Id.slice(0, 12) : '') + '\n');
+    return created;
+  });
+  audit.write({ user: req.session.username, action: 'docker.create', details: { name: parsed.name, image: parsed.image, job: job.id } });
+  res.json({ ok: true, job: jobs.view(job) });
+}));
 api.get('/docker/containers/:id/logs', wrap(async (req, res) => res.json({ logs: await docker.logs(req.params.id, Number(req.query.tail) || 500) })));
 api.get('/docker/containers/:id/stats', wrap(async (req, res) => res.json(await docker.stats(req.params.id))));
 // Non-admins get secret env values masked (they used to see them in full here).
@@ -363,19 +446,39 @@ api.post('/docker/containers/:id/recreate', express.json(), wrap(async (req, res
   const pull = !(req.body && req.body.pull === false);
   const cid = req.params.id;
   const insp = await docker.inspect(cid);
+  composePolicy.assertInspectSafeFor(req.session, insp, auth);
   const name = String(insp.Name || cid).replace(/^\//, '');
-  const job = jobs.runFn(`${pull ? 'Redeploy' : 'Recreate'} ${name}`, req.session.username, (log) => docker.recreate(cid, { pull, log, runHost: host.run }));
+  const env = req.body && req.body.env;
+  const job = jobs.runFn(`${pull ? 'Redeploy' : 'Recreate'} ${name}`, req.session.username, (log) => docker.recreate(cid, { pull, log, runHost: host.run, env }));
   res.json({ ok: true, job: jobs.view(job) });
+}));
+api.get('/docker/networks', wrap(async (req, res) => res.json({ networks: await docker.networks() })));
+api.post('/docker/containers/:id/networks/:net', wrap(async (req, res) => {
+  await docker.connectNetwork(req.params.id, req.params.net);
+  audit.write({ user: req.session.username, action: 'docker.network.connect', details: { id: req.params.id, net: req.params.net } });
+  res.json({ ok: true });
+}));
+api.delete('/docker/containers/:id/networks/:net', wrap(async (req, res) => {
+  await docker.disconnectNetwork(req.params.id, req.params.net);
+  audit.write({ user: req.session.username, action: 'docker.network.disconnect', details: { id: req.params.id, net: req.params.net } });
+  res.json({ ok: true });
 }));
 api.post('/docker/containers/:id/:action', wrap(async (req, res) => { await docker.action(req.params.id, req.params.action); res.json({ ok: true }); }));
 api.delete('/docker/containers/:id', wrap(async (req, res) => { await docker.remove(req.params.id); res.json({ ok: true }); }));
 api.get('/docker/images', wrap(async (req, res) => res.json({ images: await docker.images() })));
+api.post('/docker/images/pull', express.json(), wrap(async (req, res) => {
+  const ref = String((req.body && (req.body.ref || req.body.image || req.body.tag)) || '').trim();
+  if (!ref) return res.status(400).json({ error: 'image ref required' });
+  const job = jobs.runFn('Pull ' + ref, req.session.username, (log) => docker.pullImage(ref, log));
+  audit.write({ user: req.session.username, action: 'docker.pull', details: { ref, job: job.id } });
+  res.json({ ok: true, job: jobs.view(job) });
+}));
 api.delete('/docker/images/:id', wrap(async (req, res) => { await docker.removeImage(req.params.id); res.json({ ok: true }); }));
 api.get('/docker/volumes', wrap(async (req, res) => res.json(await docker.volumes())));
 api.delete('/docker/volumes/:name', wrap(async (req, res) => { await docker.removeVolume(req.params.name); res.json({ ok: true }); }));
 api.post('/docker/prune/:what', wrap(async (req, res) => res.json(await docker.prune(req.params.what))));
 
-// Files: viewer can read/download; operator+ can write
+// Files: viewers need a linked Linux user (read-only); operators write as that user; sudo/root is admin (or operator if sudoers allows it)
 const files = require('./files');
 api.use('/files', (req, res, next) => {
   if (['GET', 'HEAD'].includes(req.method)) return auth.role('viewer')(req, res, next);
@@ -492,6 +595,10 @@ server.on('upgrade', (req, socket, head) => {
   if (url.pathname === '/ws/logs') {
     return wss.handleUpgrade(req, socket, head, (ws) => require('./logs').follow(ws, url));
   }
+  if (url.pathname === '/ws/exec') {
+    if (!auth.atLeast(s.role, 'operator')) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return socket.destroy(); }
+    return wss.handleUpgrade(req, socket, head, (ws) => require('./container-exec')(ws, url, s));
+  }
   socket.write('HTTP/1.1 404 Not Found\r\n\r\n'); socket.destroy();
 });
 
@@ -512,7 +619,20 @@ function statsSocket(ws) {
 
 server.listen(PORT, BIND, () => {
   console.log(`Uiable ${VERSION} listening on http://${BIND}:${PORT}  (host mode: ${host.MODE}, host root: ${host.HOST_ROOT}, data: ${auth.DATA_DIR})`);
-  if (auth.needsSetup()) console.log('No accounts yet: open the UI to create the admin account.');
+  if (auth.needsSetup()) {
+    console.log('No accounts yet: open the UI to create the admin account.');
+    auth.logSetupToken(BIND);
+  }
+  try {
+    const st = require('./updates').consumePendingUpdateAlert();
+    if (st) {
+      const ok = st.phase === 'healthy';
+      alerts.notify(ok ? 'update.success' : 'update.failure',
+        ok ? 'Uiable updated successfully' : ('Uiable update ' + st.phase),
+        (st.image || '') + (st.error ? ('\n' + st.error) : '')
+      ).catch((e) => console.error('[updates] alert:', e.message));
+    }
+  } catch (e) { console.error('[updates] status:', e.message); }
 });
 
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { server.close(); process.exit(0); });

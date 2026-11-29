@@ -21,11 +21,19 @@ Password and token change paths never store plaintext secrets. Bodies on sensiti
 
 ## API tokens
 
-Settings → API tokens: Bearer `uk_…`, scopes **read** (GET only) or **operator**, optional expiry, last-used, revoke / revoke-all. Roles still apply.
+Settings → API tokens: Bearer `uk_…`, scopes **read** (GET only) or **operator**, optional expiry, last-used, revoke / revoke-all. Roles still apply. `lastUsed` is written at most once a minute per token (batched), and `config.json` writes stay atomic (temp file + rename) and serialised.
+
+## Alert channel secrets
+
+SMTP passwords, Telegram bot tokens, ntfy tokens, Discord webhook URLs and webhook headers are stored in the encrypted secret store (`secrets.env.enc`), not in `alerts.json`. Existing plaintext values are migrated on startup (or when the store is unlocked). The API only returns a masked placeholder (`••••••`); posting that placeholder back leaves the stored value unchanged.
 
 ## Roles
 
 admin · operator · viewer — enforced server-side.
+
+- **Files:** viewers are read-only and need a linked Linux user; operators read/write as that user; root/sudo is admin-only (operators may sudo only when the host sudoers policy actually allows their linked user). Uiable's data dir and Docker container config are admin-only. See [Files](files.md).
+- **Stacks, the app store, and container recreate:** creating, editing or starting a compose stack (and installing a store app) that uses `privileged`, host-root or sensitive binds, `pid`/`network`/`ipc`/`uts: host`, `cap_add`, or `devices` is **admin-only**. Operators may create and start stacks that pass this server-side YAML check.
+- **Jobs:** only the job's owner or an admin can read a job's output (`GET /api/jobs/:id`).
 
 ## Linking a Linux account
 
@@ -43,3 +51,22 @@ Each dashboard account can be linked to one Linux user on the server (first logi
 
 The container page and `GET /api/docker/containers/:id/inspect` mask values whose names look secret (password, secret, token, API/access key, private, credential, auth, cookie, session, salt, signing, encryption, `*_KEY`, license) and credentials inside URLs (`scheme://user:pass@host`). Viewers and operators only ever receive the masked values. Admins can press **Reveal** (`GET …/detail?reveal=1`), which is written to the audit log as `docker.env.reveal`.
 
+## Sessions
+
+Each sign-in creates a session with a public id (`ses_…`), the device (from the User-Agent), client IP, created time and last-seen time (updated at most once a minute). Signed-in users can list their sessions under **Settings → Security & 2FA**, revoke one, **Sign out other devices** (`POST /api/sessions/revoke-others`, keeps the current cookie), or **Sign out everywhere** (`POST /api/sessions/revoke-all`). Admins can pass `?all=1` on `GET /api/sessions` to include every account. Revoking the current session clears the cookie.
+
+## Setup token
+
+When no accounts exist, Uiable always generates a setup token, prints it in the log, and stores it at `$UIABLE_DATA_DIR/setup.token` (mode 0600). `POST /api/setup` must include `setupToken` when the process is not bound to loopback (`127.0.0.1`, `::1`, `localhost`) or when `UIABLE_REQUIRE_SETUP_TOKEN=1`. `/api/state` exposes `setupTokenRequired` so the sign-in screen can require the field. The token is compared in constant time, never written to the audit log, and the file is deleted after the first admin is created.
+
+## Settings export and import
+
+Admins can export and import dashboard configuration from **Settings → About** (`GET /api/settings/export`, `POST /api/settings/export`, `POST /api/settings/import`).
+
+- Kind `uiable-settings` (v1) includes features, Linux-linking options, alert rules/channels, and backup profiles (paths and schedules only).
+- Users, password hashes, sessions, API tokens and 2FA secrets are never included. The browser theme stays in `localStorage` and is not part of the export.
+- A plain JSON export never includes channel secrets. To include SMTP passwords, bot tokens, webhook URLs and headers, request an encrypted export (`POST /api/settings/export` with `secrets: true` and a passphrase). The file is kind `uiable-settings-enc`, OpenSSL AES-256-CBC + PBKDF2 (same construction as `secrets.env.enc`). Import of an encrypted file needs that passphrase; secrets from it are written into the secrets store.
+
+## SSH hardening
+
+`GET /api/ssh-health` (any signed-in user) reports the same SSH check as Uiable Connect: effective `PermitRootLogin`, `PasswordAuthentication` and `KbdInteractiveAuthentication` from `sshd -T` when possible, otherwise `/etc/ssh/sshd_config`. `PermitRootLogin yes` is a failure; password logins allowed is a warning; key-only with root password login off is ok. The result is shown on **Settings → About**.
